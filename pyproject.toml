@@ -1,0 +1,43 @@
+[project]
+name = "circulex-backend"
+version = "0.1.0"
+description = "AI-powered regulatory compliance platform that uses multi-agent collaboration to interpret banking regulations, implement and backtest rule changes in isolated cloud sandboxes, and prepare auditable changes for human approval."
+readme = "README.md"
+authors = [
+    { name = "Santhosh Datturi", email = "santhoshdatturi.dev@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.165.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "app"
+module-root = "."
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+    "ty>=0.0.110",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
