@@ -2,15 +2,22 @@ import hashlib
 import hmac
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from svix.webhooks import Webhook
 
+from app.core import config as config_module
 from app.core.config import settings
+from app.core.errors import DependencyUnavailable
+from app.infrastructure.providers import github as github_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.models.file import StoredFile
 from app.services import auth_service
@@ -601,3 +608,43 @@ async def test_stale_inactive_files_cleanup_webhook(
         )
     ).json()
     assert [f["filename"] for f in remaining_active] == ["active-circular.pdf"]
+
+
+def test_github_app_jwt_uses_client_id_and_relative_key_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem_bytes = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    secrets_dir = tmp_path / ".secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    key_file = secrets_dir / "github_app.private-key.pem"
+    key_file.write_bytes(pem_bytes)
+
+    monkeypatch.setattr(config_module, "BACKEND_ROOT", tmp_path)
+    monkeypatch.setattr(settings, "GITHUB_APP_CLIENT_ID", "Iv23liTestClientId")
+    monkeypatch.setattr(
+        settings,
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        ".secrets/github_app.private-key.pem",
+    )
+
+    token = github_provider.create_app_jwt()
+    decoded = jwt.decode(
+        token,
+        private_key.public_key(),
+        algorithms=["RS256"],
+    )
+    assert decoded["iss"] == "Iv23liTestClientId"
+
+    monkeypatch.setattr(
+        settings,
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        ".secrets/missing.pem",
+    )
+    with pytest.raises(DependencyUnavailable):
+        github_provider.create_app_jwt()

@@ -1,8 +1,11 @@
 import urllib.parse
+from pathlib import Path
 from typing import List, Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -42,18 +45,20 @@ class Settings(BaseSettings):
     STALE_FILE_MAX_AGE_MINUTES: int = 60
 
     # Circulex GitHub App
-    GITHUB_APP_ID: str = ""
+    GITHUB_APP_CLIENT_ID: str = ""
     GITHUB_APP_SLUG: str = "circulex-app"
-    GITHUB_APP_PRIVATE_KEY: str = ""
+    GITHUB_APP_PRIVATE_KEY_PATH: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
     GITHUB_STATE_SECRET: str = ""
 
-    @field_validator("GITHUB_APP_PRIVATE_KEY", mode="before")
-    @classmethod
-    def normalize_github_private_key(cls, v: object) -> str:
-        if not isinstance(v, str):
-            return ""
-        return v.replace("\\n", "\n").strip()
+    def resolve_github_private_key_path(self) -> Path | None:
+        raw_path = self.GITHUB_APP_PRIVATE_KEY_PATH.strip()
+        if not raw_path:
+            return None
+        key_path = Path(raw_path)
+        if not key_path.is_absolute():
+            key_path = BACKEND_ROOT / key_path
+        return key_path
 
     @field_validator("DEBUG", mode="before")
     @classmethod

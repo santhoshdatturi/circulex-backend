@@ -15,5 +15,9 @@ wheels/
 # IDE-specific files
 .vscode/
 
-# Environment variables
+# Environment variables and secrets
 .env
+*.pem
+
+# Local configuration files
+.local

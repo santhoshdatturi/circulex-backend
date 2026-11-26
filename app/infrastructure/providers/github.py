@@ -1,4 +1,6 @@
 import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,9 +20,35 @@ _GITHUB_HEADERS = {
 }
 
 
+@lru_cache(maxsize=4)
+def _read_private_key_cached(resolved_path: str, mtime_ns: int) -> str:
+    del mtime_ns
+    return Path(resolved_path).read_text(encoding="utf-8").strip()
+
+
+def _load_github_private_key() -> str:
+    key_path = settings.resolve_github_private_key_path()
+    if key_path is None:
+        return ""
+    if not key_path.is_file():
+        raise DependencyUnavailable(
+            "GitHub App private key file was not found.",
+        )
+    try:
+        resolved = str(key_path.resolve())
+        mtime_ns = key_path.stat().st_mtime_ns
+        return _read_private_key_cached(resolved, mtime_ns)
+    except OSError as exc:
+        raise DependencyUnavailable(
+            "GitHub App private key file could not be read.",
+        ) from exc
+
+
 def create_app_jwt() -> str:
     """Signs a short-lived RS256 JWT authenticating as the Circulex GitHub App."""
-    if not settings.GITHUB_APP_ID or not settings.GITHUB_APP_PRIVATE_KEY:
+    client_id = settings.GITHUB_APP_CLIENT_ID.strip()
+    private_key = _load_github_private_key()
+    if not client_id or not private_key:
         raise DependencyUnavailable(
             "GitHub App credentials are not configured.",
         )
@@ -29,9 +57,9 @@ def create_app_jwt() -> str:
     payload = {
         "iat": now - 60,
         "exp": now + 540,
-        "iss": settings.GITHUB_APP_ID,
+        "iss": client_id,
     }
-    return jwt.encode(payload, settings.GITHUB_APP_PRIVATE_KEY, algorithm="RS256")
+    return jwt.encode(payload, private_key, algorithm="RS256")
 
 
 async def _github_request(

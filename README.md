@@ -43,7 +43,7 @@ FastAPI backend for the Circulex regulatory compliance platform—handling multi
    | `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY`, `CLERK_JWT_KEY`, `CLERK_WEBHOOK_SIGNING_SECRET` | Clerk JWT verification, backend API lookup, and Svix webhook verification |
    | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET_NAME`, `AWS_S3_ENDPOINT_URL` | S3 bucket credentials and optional custom endpoint |
    | `CLEANUP_WEBHOOK_SECRET`, `STALE_FILE_MAX_AGE_MINUTES` | Bearer secret and TTL (default `60` minutes) for stale draft cleanup |
-   | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_STATE_SECRET` | GitHub App JWT signing, install state HMAC, and webhook verification |
+   | `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_STATE_SECRET` | GitHub App JWT signing (via Client ID + PEM file path), install state HMAC, and webhook verification |
 
    > **Note (S3 CORS):** Because the frontend uploads files directly from the browser using presigned PUT URLs, configure CORS on your S3 bucket to allow `GET`, `PUT`, and `HEAD` from your frontend origin(s) with `AllowedHeaders: ["*"]` and `ExposeHeaders: ["ETag"]`.
 
