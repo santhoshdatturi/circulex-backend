@@ -49,30 +49,12 @@ async def connect_installation_from_callback(
     payload: GitHubInstallationCallbackRequest,
 ) -> GitHubInstallation:
     """
-    Completes a GitHub App installation callback (dashboard flow with signed state,
-    or direct GitHub Marketplace install verified via the user's GitHub OAuth token).
+    Completes a GitHub App installation callback:
+    - Dashboard installs verify HMAC-signed `state`.
+    - Marketplace installs verify via GitHub App OAuth `code`.
+    - Existing team installations allow an authenticated team admin to refresh metadata
+      on GitHub update redirects (`setup_action=update`).
     """
-    if payload.state:
-        try:
-            verify_github_install_state(
-                payload.state,
-                expected_team_id=team_id,
-                expected_user_id=user_id,
-            )
-        except ValueError as exc:
-            raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
-    else:
-        accessible_ids = await github_provider.list_user_accessible_installation_ids(
-            user_id
-        )
-        if payload.github_installation_id not in accessible_ids:
-            raise Forbidden(
-                "Could not verify ownership of this GitHub App installation."
-            )
-
-    remote = await github_provider.get_installation(payload.github_installation_id)
-    now = datetime.now(UTC)
-
     existing = (
         await db.execute(
             select(GitHubInstallation).where(
@@ -82,13 +64,41 @@ async def connect_installation_from_callback(
         )
     ).scalar_one_or_none()
 
-    if existing is not None:
-        if existing.team_id != team_id:
-            raise ConflictError(
-                "This GitHub App installation is already connected to another team.",
-                code=ErrorCode.GITHUB_INSTALLATION_CONFLICT,
-                context={"github_installation_id": payload.github_installation_id},
+    if existing is not None and existing.team_id != team_id:
+        raise ConflictError(
+            "This GitHub App installation is already connected to another team.",
+            code=ErrorCode.GITHUB_INSTALLATION_CONFLICT,
+            context={"github_installation_id": payload.github_installation_id},
+        )
+
+    if payload.state:
+        try:
+            verify_github_install_state(
+                payload.state,
+                expected_team_id=team_id,
+                expected_user_id=user_id,
             )
+        except ValueError as exc:
+            raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
+    elif existing is None:
+        if not payload.code:
+            raise Forbidden(
+                "Could not verify ownership of this GitHub App installation."
+            )
+        accessible_ids = (
+            await github_provider.exchange_oauth_code_and_list_installation_ids(
+                payload.code
+            )
+        )
+        if payload.github_installation_id not in accessible_ids:
+            raise Forbidden(
+                "Could not verify ownership of this GitHub App installation."
+            )
+
+    remote = await github_provider.get_installation(payload.github_installation_id)
+    now = datetime.now(UTC)
+
+    if existing is not None:
         existing.account_login = remote["account_login"]
         existing.account_type = remote["account_type"]
         existing.avatar_url = remote["avatar_url"]

@@ -175,29 +175,8 @@ async def delete_installation(github_installation_id: int) -> None:
     )
 
 
-async def list_user_accessible_installation_ids(clerk_user_id: str) -> set[int]:
-    """
-    Uses the user's Clerk GitHub OAuth token to list GitHub App installation IDs
-    the user is authorized to manage (used for state-less Marketplace installs).
-    """
-    from app.core.security import get_clerk_client
-
-    clerk = get_clerk_client()
-    if clerk is None:
-        return set()
-
-    try:
-        tokens = await clerk.users.get_o_auth_access_token_async(
-            user_id=clerk_user_id,
-            provider="oauth_github",
-        )
-    except Exception:
-        return set()
-
-    if not tokens:
-        return set()
-
-    oauth_token = tokens[0].token
+async def _fetch_user_installation_ids(oauth_token: str) -> set[int]:
+    """Lists GitHub App installation IDs accessible to a GitHub user token."""
     if not oauth_token:
         return set()
 
@@ -224,3 +203,33 @@ async def list_user_accessible_installation_ids(clerk_user_id: str) -> set[int]:
         page += 1
 
     return installation_ids
+
+
+async def exchange_oauth_code_and_list_installation_ids(code: str) -> set[int]:
+    """Exchanges a GitHub App OAuth code for a user token and lists accessible installations."""
+    client_id = settings.GITHUB_APP_CLIENT_ID.strip()
+    client_secret = settings.GITHUB_APP_CLIENT_SECRET.strip()
+    if not client_id or not client_secret or not code.strip():
+        return set()
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code.strip(),
+            },
+        )
+
+    if response.status_code >= 400:
+        return set()
+
+    payload = response.json()
+    if not isinstance(payload, dict):
+        return set()
+    access_token = str(payload.get("access_token") or "")
+    if not access_token:
+        return set()
+    return await _fetch_user_installation_ids(access_token)

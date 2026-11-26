@@ -154,6 +154,14 @@ async def test_github_multi_repo_and_circular_workflow(
     )
     assert bad_state_resp.status_code == 400
 
+    # Unlinked installation without state or OAuth code is forbidden
+    unverified_resp = await client.post(
+        f"{API}/github/installations/callback",
+        headers=team_headers,
+        json={"github_installation_id": 987654},
+    )
+    assert unverified_resp.status_code == 403
+
     # 2. Complete GitHub App installation callback (lazy-syncs User & Team on first write)
     inst_resp = await client.post(
         f"{API}/github/installations/callback",
@@ -167,14 +175,23 @@ async def test_github_multi_repo_and_circular_workflow(
     assert inst_body["account_login"] == "global-finbank"
     assert inst_body["repository_selection"] == "selected"
 
-    # Idempotent repeat callback succeeds cleanly
+    # Idempotent update redirect callback (no state/code) succeeds for owning team admin
     inst_repeat = await client.post(
         f"{API}/github/installations/callback",
         headers=team_headers,
-        json={"github_installation_id": 987654, "state": state},
+        json={"github_installation_id": 987654},
     )
     assert inst_repeat.status_code == 200
     assert inst_repeat.json()["id"] == installation_id
+
+    # OAuth code callback (Marketplace or OAuth install without state)
+    inst_code = await client.post(
+        f"{API}/github/installations/callback",
+        headers=team_headers,
+        json={"github_installation_id": 987654, "code": "gh_oauth_code_123"},
+    )
+    assert inst_code.status_code == 200
+    assert inst_code.json()["id"] == installation_id
 
     # 3. Connect multiple repositories from live GitHub list
     avail_resp = await client.get(
@@ -373,7 +390,7 @@ async def test_clerk_webhooks_user_and_team_lifecycle(
         await client.post(
             f"{API}/github/installations/callback",
             headers=team_headers,
-            json={"github_installation_id": 987654},
+            json={"github_installation_id": 987654, "code": "gh_oauth_code_123"},
         )
     ).status_code == 200
 
@@ -402,20 +419,20 @@ async def test_github_marketplace_install_and_webhooks(
     }
 
     # 1. Marketplace install (no state) rejects unowned installation_id
-    mock_github["list_user_accessible_installation_ids"].return_value = {111111}
+    mock_github["exchange_oauth_code_and_list_installation_ids"].return_value = {111111}
     denied = await client.post(
         f"{API}/github/installations/callback",
         headers=team_headers,
-        json={"github_installation_id": 987654},
+        json={"github_installation_id": 987654, "code": "gh_oauth_code_mkt"},
     )
     assert denied.status_code == 403
 
-    # Succeeds when GitHub confirms user owns the installation
-    mock_github["list_user_accessible_installation_ids"].return_value = {987654}
+    # Succeeds when GitHub confirms user owns the installation via OAuth code
+    mock_github["exchange_oauth_code_and_list_installation_ids"].return_value = {987654}
     allowed = await client.post(
         f"{API}/github/installations/callback",
         headers=team_headers,
-        json={"github_installation_id": 987654},
+        json={"github_installation_id": 987654, "code": "gh_oauth_code_mkt"},
     )
     assert allowed.status_code == 200
     installation_id = allowed.json()["id"]

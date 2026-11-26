@@ -83,6 +83,7 @@ class ConnectedRepository(ConnectedRepositoryBase, table=True):
 class GitHubInstallationCallbackRequest(SQLModel):
     github_installation_id: int
     state: Optional[str] = None
+    code: Optional[str] = None
 
 
 class GitHubInstallationRead(GitHubInstallationBase):

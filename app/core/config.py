@@ -46,6 +46,7 @@ class Settings(BaseSettings):
 
     # Circulex GitHub App
     GITHUB_APP_CLIENT_ID: str = ""
+    GITHUB_APP_CLIENT_SECRET: str = ""
     GITHUB_APP_SLUG: str = "circulex-app"
     GITHUB_APP_PRIVATE_KEY_PATH: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""

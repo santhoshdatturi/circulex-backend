@@ -129,20 +129,22 @@ def mock_github(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
         ]
     )
     delete_inst = AsyncMock(return_value=None)
-    list_user_inst = AsyncMock(return_value={987654})
+    exchange_oauth_inst = AsyncMock(return_value={987654})
 
     monkeypatch.setattr(github_provider, "get_installation", get_inst)
     monkeypatch.setattr(github_provider, "list_installation_repositories", list_repos)
     monkeypatch.setattr(github_provider, "delete_installation", delete_inst)
     monkeypatch.setattr(
-        github_provider, "list_user_accessible_installation_ids", list_user_inst
+        github_provider,
+        "exchange_oauth_code_and_list_installation_ids",
+        exchange_oauth_inst,
     )
 
     return {
         "get_installation": get_inst,
         "list_installation_repositories": list_repos,
         "delete_installation": delete_inst,
-        "list_user_accessible_installation_ids": list_user_inst,
+        "exchange_oauth_code_and_list_installation_ids": exchange_oauth_inst,
     }
 
 
