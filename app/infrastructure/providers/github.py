@@ -1,0 +1,195 @@
+import time
+from typing import Any
+
+import httpx
+import jwt
+
+from app.core.config import settings
+from app.core.errors import (
+    DependencyUnavailable,
+    ExternalServiceFailed,
+    GitHubInstallationNotFound,
+)
+
+GITHUB_API_BASE = "https://api.github.com"
+_GITHUB_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+
+def create_app_jwt() -> str:
+    """Signs a short-lived RS256 JWT authenticating as the Circulex GitHub App."""
+    if not settings.GITHUB_APP_ID or not settings.GITHUB_APP_PRIVATE_KEY:
+        raise DependencyUnavailable(
+            "GitHub App credentials are not configured.",
+        )
+
+    now = int(time.time())
+    payload = {
+        "iat": now - 60,
+        "exp": now + 540,
+        "iss": settings.GITHUB_APP_ID,
+    }
+    return jwt.encode(payload, settings.GITHUB_APP_PRIVATE_KEY, algorithm="RS256")
+
+
+async def _github_request(
+    method: str,
+    path: str,
+    *,
+    token: str,
+    scheme: str = "Bearer",
+    allow_404: bool = False,
+) -> tuple[int, Any]:
+    headers = {**_GITHUB_HEADERS, "Authorization": f"{scheme} {token}"}
+    async with httpx.AsyncClient(base_url=GITHUB_API_BASE, timeout=15.0) as client:
+        response = await client.request(method, path, headers=headers)
+
+    if response.status_code == 404 and allow_404:
+        return 404, None
+    if response.status_code >= 400:
+        raise ExternalServiceFailed(
+            "GitHub API request failed.",
+            context={"path": path, "status_code": response.status_code},
+        )
+    if response.status_code == 204 or not response.content:
+        return response.status_code, None
+    return response.status_code, response.json()
+
+
+async def get_installation(github_installation_id: int) -> dict[str, Any]:
+    """Fetches authoritative installation metadata from GitHub."""
+    app_jwt = create_app_jwt()
+    status_code, data = await _github_request(
+        "GET",
+        f"/app/installations/{github_installation_id}",
+        token=app_jwt,
+        allow_404=True,
+    )
+    if status_code == 404 or not isinstance(data, dict):
+        raise GitHubInstallationNotFound(str(github_installation_id))
+
+    account = data.get("account") or {}
+    return {
+        "github_installation_id": int(data["id"]),
+        "account_login": str(account.get("login") or ""),
+        "account_type": str(account.get("type") or "Organization"),
+        "avatar_url": account.get("avatar_url"),
+        "repository_selection": str(data.get("repository_selection") or "all"),
+        "is_active": data.get("suspended_at") is None,
+    }
+
+
+async def create_installation_access_token(github_installation_id: int) -> str:
+    """Exchanges the App JWT for a 1-hour installation access token."""
+    app_jwt = create_app_jwt()
+    status_code, data = await _github_request(
+        "POST",
+        f"/app/installations/{github_installation_id}/access_tokens",
+        token=app_jwt,
+        allow_404=True,
+    )
+    if status_code == 404 or not isinstance(data, dict) or "token" not in data:
+        raise GitHubInstallationNotFound(str(github_installation_id))
+    return str(data["token"])
+
+
+async def list_installation_repositories(
+    github_installation_id: int,
+) -> list[dict[str, Any]]:
+    """Lists all repositories accessible to the given GitHub App installation."""
+    inst_token = await create_installation_access_token(github_installation_id)
+    repositories: list[dict[str, Any]] = []
+    page = 1
+
+    while True:
+        _, data = await _github_request(
+            "GET",
+            f"/installation/repositories?per_page=100&page={page}",
+            token=inst_token,
+            scheme="token",
+        )
+        batch = data.get("repositories", []) if isinstance(data, dict) else []
+        for repo in batch:
+            repositories.append(
+                {
+                    "github_repo_id": int(repo["id"]),
+                    "full_name": str(repo["full_name"]),
+                    "default_branch": str(repo.get("default_branch") or "main"),
+                    "private": bool(repo.get("private", True)),
+                    "html_url": repo.get("html_url"),
+                }
+            )
+        total_count = (
+            int(data.get("total_count", len(repositories)))
+            if isinstance(data, dict)
+            else 0
+        )
+        if not batch or len(repositories) >= total_count:
+            break
+        page += 1
+
+    return repositories
+
+
+async def delete_installation(github_installation_id: int) -> None:
+    """Uninstalls the GitHub App from the target GitHub account/organization."""
+    app_jwt = create_app_jwt()
+    await _github_request(
+        "DELETE",
+        f"/app/installations/{github_installation_id}",
+        token=app_jwt,
+        allow_404=True,
+    )
+
+
+async def list_user_accessible_installation_ids(clerk_user_id: str) -> set[int]:
+    """
+    Uses the user's Clerk GitHub OAuth token to list GitHub App installation IDs
+    the user is authorized to manage (used for state-less Marketplace installs).
+    """
+    from app.core.security import get_clerk_client
+
+    clerk = get_clerk_client()
+    if clerk is None:
+        return set()
+
+    try:
+        tokens = await clerk.users.get_o_auth_access_token_async(
+            user_id=clerk_user_id,
+            provider="oauth_github",
+        )
+    except Exception:
+        return set()
+
+    if not tokens:
+        return set()
+
+    oauth_token = tokens[0].token
+    if not oauth_token:
+        return set()
+
+    installation_ids: set[int] = set()
+    page = 1
+    while True:
+        _, data = await _github_request(
+            "GET",
+            f"/user/installations?per_page=100&page={page}",
+            token=oauth_token,
+            scheme="Bearer",
+        )
+        batch = data.get("installations", []) if isinstance(data, dict) else []
+        for item in batch:
+            if "id" in item:
+                installation_ids.add(int(item["id"]))
+        total_count = (
+            int(data.get("total_count", len(installation_ids)))
+            if isinstance(data, dict)
+            else 0
+        )
+        if not batch or len(installation_ids) >= total_count:
+            break
+        page += 1
+
+    return installation_ids

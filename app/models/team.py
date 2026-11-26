@@ -1,0 +1,51 @@
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, List, Optional
+
+from sqlmodel import Field, Relationship, SQLModel
+
+if TYPE_CHECKING:
+    from app.models.circular import RegulatoryCircular
+    from app.models.file import StoredFile
+    from app.models.github import ConnectedRepository, GitHubInstallation
+
+
+class TeamBase(SQLModel):
+    name: str = Field(default="Team", min_length=1, max_length=150)
+    slug: Optional[str] = Field(default=None, index=True, max_length=80)
+
+
+class Team(TeamBase, table=True):
+    """Minimal bank/team tenant synced from Clerk Organizations via webhooks."""
+
+    __tablename__ = "teams"
+
+    id: str = Field(primary_key=True, index=True)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), nullable=False
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), nullable=False
+    )
+
+    files: List["StoredFile"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    circulars: List["RegulatoryCircular"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    github_installations: List["GitHubInstallation"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    repositories: List["ConnectedRepository"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
+
+class TeamRead(TeamBase):
+    id: str
+    created_at: datetime
+    updated_at: datetime

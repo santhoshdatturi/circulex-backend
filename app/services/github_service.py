@@ -1,0 +1,372 @@
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import quote
+from uuid import UUID
+
+from sqlalchemy import delete as sa_delete
+from sqlalchemy import update as sa_update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.core.config import settings
+from app.core.errors import (
+    ConflictError,
+    ErrorCode,
+    Forbidden,
+    GitHubInstallationNotFound,
+    RepositoryNotFound,
+    ValidationFailed,
+)
+from app.core.security import create_github_install_state, verify_github_install_state
+from app.infrastructure.providers import github as github_provider
+from app.models.github import (
+    ConnectedRepository,
+    ConnectedRepositoryCreate,
+    ConnectedRepositoryUpdate,
+    GitHubAvailableRepository,
+    GitHubInstallation,
+    GitHubInstallationCallbackRequest,
+)
+from app.services import auth_service
+
+
+def build_install_url(team_id: str, user_id: str) -> str:
+    """Builds the GitHub App installation URL with an HMAC-signed state token."""
+    slug = settings.GITHUB_APP_SLUG or "circulex-app"
+    state = create_github_install_state(team_id, user_id)
+    return (
+        f"https://github.com/apps/{slug}/installations/new"
+        f"?state={quote(state, safe='')}"
+    )
+
+
+async def connect_installation_from_callback(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    user_id: str,
+    payload: GitHubInstallationCallbackRequest,
+) -> GitHubInstallation:
+    """
+    Completes a GitHub App installation callback (dashboard flow with signed state,
+    or direct GitHub Marketplace install verified via the user's GitHub OAuth token).
+    """
+    if payload.state:
+        try:
+            verify_github_install_state(
+                payload.state,
+                expected_team_id=team_id,
+                expected_user_id=user_id,
+            )
+        except ValueError as exc:
+            raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
+    else:
+        accessible_ids = await github_provider.list_user_accessible_installation_ids(
+            user_id
+        )
+        if payload.github_installation_id not in accessible_ids:
+            raise Forbidden(
+                "Could not verify ownership of this GitHub App installation."
+            )
+
+    remote = await github_provider.get_installation(payload.github_installation_id)
+    now = datetime.now(UTC)
+
+    existing = (
+        await db.execute(
+            select(GitHubInstallation).where(
+                col(GitHubInstallation.github_installation_id)
+                == payload.github_installation_id
+            )
+        )
+    ).scalar_one_or_none()
+
+    if existing is not None:
+        if existing.team_id != team_id:
+            raise ConflictError(
+                "This GitHub App installation is already connected to another team.",
+                code=ErrorCode.GITHUB_INSTALLATION_CONFLICT,
+                context={"github_installation_id": payload.github_installation_id},
+            )
+        existing.account_login = remote["account_login"]
+        existing.account_type = remote["account_type"]
+        existing.avatar_url = remote["avatar_url"]
+        existing.repository_selection = remote["repository_selection"]
+        existing.is_active = remote["is_active"]
+        existing.updated_at = now
+        db.add(existing)
+        await db.flush()
+        await db.refresh(existing)
+        return existing
+
+    def _build_installation() -> GitHubInstallation:
+        return GitHubInstallation(
+            github_installation_id=remote["github_installation_id"],
+            account_login=remote["account_login"],
+            account_type=remote["account_type"],
+            avatar_url=remote["avatar_url"],
+            repository_selection=remote["repository_selection"],
+            is_active=remote["is_active"],
+            team_id=team_id,
+            connected_by_id=user_id,
+            created_at=now,
+            updated_at=now,
+        )
+
+    installation = _build_installation()
+    try:
+        async with db.begin_nested():
+            db.add(installation)
+            await db.flush()
+    except IntegrityError as exc:
+        concurrent = (
+            await db.execute(
+                select(GitHubInstallation).where(
+                    col(GitHubInstallation.github_installation_id)
+                    == payload.github_installation_id
+                )
+            )
+        ).scalar_one_or_none()
+        if concurrent is not None:
+            if concurrent.team_id == team_id:
+                return concurrent
+            raise ConflictError(
+                "This GitHub App installation is already connected.",
+                code=ErrorCode.GITHUB_INSTALLATION_CONFLICT,
+                context={"github_installation_id": payload.github_installation_id},
+            ) from exc
+
+        # User or Team webhook may not have landed yet — ensure both exist and retry
+        await auth_service.ensure_user_and_team_exist(
+            db, user_id=user_id, team_id=team_id
+        )
+        installation = _build_installation()
+        db.add(installation)
+        await db.flush()
+
+    await db.refresh(installation)
+    return installation
+
+
+async def list_available_repositories(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    installation_id: UUID,
+) -> list[GitHubAvailableRepository]:
+    """Fetches live repositories accessible to the installation from GitHub."""
+    installation = (
+        await db.execute(
+            select(GitHubInstallation).where(
+                col(GitHubInstallation.id) == installation_id,
+                col(GitHubInstallation.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if installation is None:
+        raise GitHubInstallationNotFound(str(installation_id))
+
+    remote_repos = await github_provider.list_installation_repositories(
+        installation.github_installation_id
+    )
+    connected_ids = set(
+        (
+            await db.execute(
+                select(col(ConnectedRepository.github_repo_id)).where(
+                    col(ConnectedRepository.team_id) == team_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    return [
+        GitHubAvailableRepository(
+            github_repo_id=repo["github_repo_id"],
+            full_name=repo["full_name"],
+            default_branch=repo["default_branch"],
+            private=repo["private"],
+            html_url=repo["html_url"],
+            already_connected=repo["github_repo_id"] in connected_ids,
+        )
+        for repo in remote_repos
+    ]
+
+
+async def connect_repository(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    user_id: str,
+    payload: ConnectedRepositoryCreate,
+) -> ConnectedRepository:
+    """Verifies repo access against GitHub and connects it to the team."""
+    installation = (
+        await db.execute(
+            select(GitHubInstallation).where(
+                col(GitHubInstallation.id) == payload.installation_id,
+                col(GitHubInstallation.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if installation is None:
+        raise GitHubInstallationNotFound(str(payload.installation_id))
+
+    remote_repos = await github_provider.list_installation_repositories(
+        installation.github_installation_id
+    )
+    matched = next(
+        (r for r in remote_repos if r["github_repo_id"] == payload.github_repo_id),
+        None,
+    )
+    if matched is None:
+        raise RepositoryNotFound(str(payload.github_repo_id))
+
+    repository = ConnectedRepository(
+        github_repo_id=matched["github_repo_id"],
+        full_name=matched["full_name"],
+        default_branch=matched["default_branch"],
+        private=matched["private"],
+        html_url=matched["html_url"],
+        team_id=team_id,
+        installation_id=installation.id,
+        connected_by_id=user_id,
+    )
+    db.add(repository)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        raise ConflictError(
+            "This repository is already connected to the team.",
+            code=ErrorCode.REPOSITORY_ALREADY_CONNECTED,
+            context={"github_repo_id": payload.github_repo_id},
+        ) from exc
+    await db.refresh(repository)
+    return repository
+
+
+async def update_repository(
+    db: AsyncSession,
+    *,
+    repository_id: UUID,
+    team_id: str,
+    payload: ConnectedRepositoryUpdate,
+) -> ConnectedRepository:
+    result = await db.execute(
+        select(ConnectedRepository).where(
+            col(ConnectedRepository.id) == repository_id,
+            col(ConnectedRepository.team_id) == team_id,
+        )
+    )
+    repository = result.scalar_one_or_none()
+    if repository is None:
+        raise RepositoryNotFound(str(repository_id))
+
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        return repository
+
+    for field, value in updates.items():
+        setattr(repository, field, value)
+    repository.updated_at = datetime.now(UTC)
+    db.add(repository)
+    await db.flush()
+    await db.refresh(repository)
+    return repository
+
+
+async def disconnect_installation(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    installation_id: UUID,
+) -> None:
+    """Uninstalls the GitHub App on GitHub and deletes the local installation record."""
+    installation = (
+        await db.execute(
+            select(GitHubInstallation).where(
+                col(GitHubInstallation.id) == installation_id,
+                col(GitHubInstallation.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if installation is None:
+        raise GitHubInstallationNotFound(str(installation_id))
+
+    await github_provider.delete_installation(installation.github_installation_id)
+    await db.delete(installation)
+    await db.flush()
+
+
+async def handle_github_webhook(
+    db: AsyncSession,
+    *,
+    event_name: str,
+    event: dict[str, Any],
+) -> str:
+    """Synchronizes local installation and repository state with GitHub webhooks."""
+    action = str(event.get("action") or "")
+    installation_data = event.get("installation")
+    if not isinstance(installation_data, dict) or "id" not in installation_data:
+        return f"{event_name}:{action}" if action else event_name
+
+    github_installation_id = int(installation_data["id"])
+
+    if event_name == "installation":
+        if action == "deleted":
+            installation = (
+                await db.execute(
+                    select(GitHubInstallation).where(
+                        col(GitHubInstallation.github_installation_id)
+                        == github_installation_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if installation is not None:
+                await db.delete(installation)
+                await db.flush()
+        elif action in ("suspend", "unsuspend"):
+            await db.execute(
+                sa_update(GitHubInstallation)
+                .where(
+                    col(GitHubInstallation.github_installation_id)
+                    == github_installation_id
+                )
+                .values(
+                    is_active=(action == "unsuspend"),
+                    updated_at=datetime.now(UTC),
+                )
+            )
+
+    elif event_name == "installation_repositories":
+        installation = (
+            await db.execute(
+                select(GitHubInstallation).where(
+                    col(GitHubInstallation.github_installation_id)
+                    == github_installation_id
+                )
+            )
+        ).scalar_one_or_none()
+        if installation is not None:
+            if action == "removed":
+                removed = event.get("repositories_removed") or []
+                removed_ids = [
+                    int(r["id"]) for r in removed if isinstance(r, dict) and "id" in r
+                ]
+                if removed_ids:
+                    await db.execute(
+                        sa_delete(ConnectedRepository).where(
+                            col(ConnectedRepository.installation_id) == installation.id,
+                            col(ConnectedRepository.github_repo_id).in_(removed_ids),
+                        )
+                    )
+            repo_selection = event.get("repository_selection")
+            if isinstance(repo_selection, str) and repo_selection:
+                installation.repository_selection = repo_selection
+                installation.updated_at = datetime.now(UTC)
+                db.add(installation)
+                await db.flush()
+
+    return f"{event_name}:{action}" if action else event_name
