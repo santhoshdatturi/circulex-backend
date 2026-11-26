@@ -53,3 +53,9 @@ When designing, building, or modifying SQLModel table models, Pydantic schemas, 
 - **Always Use `uv add`:** Never edit dependency declarations in `pyproject.toml` manually. Use `uv add <package>` or `uv add --dev <package>` to manage dependencies and synchronize `uv.lock`.
 - **Avoid Unnecessary Dependencies:** Prefer existing project dependencies and standard-library functionality when sufficient.
 - **Respect Existing Tooling:** Use the project's established `uv`, `just`, testing, linting, formatting, and type-checking configurations rather than introducing competing tools.
+
+## 8. Error Handling & Security Hygiene
+
+- **Never Expose Internal Infrastructure in HTTP Responses:** Never include server filesystem paths, `.env`/secret names, configuration state (`credentials not configured`, `key file not found`), `str(exc)`, stack traces, SQL errors, or provider/bucket internals in `AppError.safe_message` or any HTTP JSON response.
+- **Log Internals Privately via `context`:** Pass debugging details only in `context={...}` so [error_handlers.py](app/api/error_handlers.py) logs them server-side while returning a safe, generic `safe_message` (e.g. `"GitHub integration is temporarily unavailable."`).
+- **Use Explicit `ErrorCode` Values:** Add semantic `ErrorCode` entries in `app/core/errors.py` for expected failure cases so clients map localized/user-friendly copy purely by `code` and HTTP status rather than parsing backend strings.

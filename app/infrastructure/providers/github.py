@@ -32,7 +32,8 @@ def _load_github_private_key() -> str:
         return ""
     if not key_path.is_file():
         raise DependencyUnavailable(
-            "GitHub App private key file was not found.",
+            "GitHub integration is temporarily unavailable.",
+            context={"reason": "github_app_private_key_missing"},
         )
     try:
         resolved = str(key_path.resolve())
@@ -40,7 +41,8 @@ def _load_github_private_key() -> str:
         return _read_private_key_cached(resolved, mtime_ns)
     except OSError as exc:
         raise DependencyUnavailable(
-            "GitHub App private key file could not be read.",
+            "GitHub integration is temporarily unavailable.",
+            context={"reason": "github_app_private_key_unreadable"},
         ) from exc
 
 
@@ -50,7 +52,8 @@ def create_app_jwt() -> str:
     private_key = _load_github_private_key()
     if not client_id or not private_key:
         raise DependencyUnavailable(
-            "GitHub App credentials are not configured.",
+            "GitHub integration is temporarily unavailable.",
+            context={"reason": "github_app_not_configured"},
         )
 
     now = int(time.time())
@@ -78,7 +81,7 @@ async def _github_request(
         return 404, None
     if response.status_code >= 400:
         raise ExternalServiceFailed(
-            "GitHub API request failed.",
+            "GitHub service is temporarily unavailable.",
             context={"path": path, "status_code": response.status_code},
         )
     if response.status_code == 204 or not response.content:

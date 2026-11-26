@@ -646,5 +646,10 @@ def test_github_app_jwt_uses_client_id_and_relative_key_path(
         "GITHUB_APP_PRIVATE_KEY_PATH",
         ".secrets/missing.pem",
     )
-    with pytest.raises(DependencyUnavailable):
+    with pytest.raises(DependencyUnavailable) as exc_info:
         github_provider.create_app_jwt()
+    assert (
+        exc_info.value.safe_message == "GitHub integration is temporarily unavailable."
+    )
+    assert "pem" not in exc_info.value.safe_message.lower()
+    assert exc_info.value.context == {"reason": "github_app_private_key_missing"}

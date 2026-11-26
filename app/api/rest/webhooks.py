@@ -25,9 +25,16 @@ async def clerk_webhook(
     try:
         event = verify_clerk_webhook(payload, request.headers)
     except RuntimeError as exc:
-        raise DependencyUnavailable(str(exc)) from exc
+        raise DependencyUnavailable(
+            "Webhook service is temporarily unavailable.",
+            context={"reason": str(exc)},
+        ) from exc
     except ValueError as exc:
-        raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
+        raise ValidationFailed(
+            "Invalid webhook request.",
+            code=ErrorCode.INVALID_REQUEST,
+            context={"reason": str(exc)},
+        ) from exc
 
     event_type = await auth_service.handle_clerk_webhook(db, event)
     return {"status": "ok", "event_type": event_type}
@@ -45,9 +52,16 @@ async def github_webhook(
     try:
         event = verify_github_webhook(payload, x_hub_signature_256)
     except RuntimeError as exc:
-        raise DependencyUnavailable(str(exc)) from exc
+        raise DependencyUnavailable(
+            "Webhook service is temporarily unavailable.",
+            context={"reason": str(exc)},
+        ) from exc
     except ValueError as exc:
-        raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
+        raise ValidationFailed(
+            "Invalid webhook request.",
+            code=ErrorCode.INVALID_REQUEST,
+            context={"reason": str(exc)},
+        ) from exc
 
     event_name = x_github_event or "unknown"
     handled = await github_service.handle_github_webhook(
@@ -65,9 +79,16 @@ async def cleanup_stale_files_webhook(
     try:
         verify_cleanup_webhook(authorization)
     except RuntimeError as exc:
-        raise DependencyUnavailable(str(exc)) from exc
+        raise DependencyUnavailable(
+            "Webhook service is temporarily unavailable.",
+            context={"reason": str(exc)},
+        ) from exc
     except ValueError as exc:
-        raise ValidationFailed(str(exc), code=ErrorCode.INVALID_REQUEST) from exc
+        raise ValidationFailed(
+            "Invalid webhook request.",
+            code=ErrorCode.INVALID_REQUEST,
+            context={"reason": str(exc)},
+        ) from exc
 
     summary = await storage_service.cleanup_stale_inactive_files(db)
     return {"status": "ok", **summary}

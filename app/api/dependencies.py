@@ -24,10 +24,10 @@ async def get_token_claims(
     try:
         token_claims = await verify_clerk_token(credentials.credentials)
     except ValueError as exc:
-        raise InvalidAuthenticationToken(str(exc)) from exc
+        raise InvalidAuthenticationToken() from exc
 
     if not token_claims.get("sub"):
-        raise InvalidAuthenticationToken("Invalid token: missing subject.")
+        raise InvalidAuthenticationToken()
 
     return token_claims
 
