@@ -22,9 +22,7 @@ from app.core.security import create_github_install_state, verify_github_install
 from app.infrastructure.providers import github as github_provider
 from app.models.github import (
     ConnectedRepository,
-    ConnectedRepositoryCreate,
     ConnectedRepositoryUpdate,
-    GitHubAvailableRepository,
     GitHubInstallation,
     GitHubInstallationCallbackRequest,
 )
@@ -107,6 +105,7 @@ async def connect_installation_from_callback(
         existing.updated_at = now
         db.add(existing)
         await db.flush()
+        await sync_installation_repositories(db, installation=existing, user_id=user_id)
         await db.refresh(existing)
         return existing
 
@@ -140,6 +139,9 @@ async def connect_installation_from_callback(
         ).scalar_one_or_none()
         if concurrent is not None:
             if concurrent.team_id == team_id:
+                await sync_installation_repositories(
+                    db, installation=concurrent, user_id=user_id
+                )
                 return concurrent
             raise ConflictError(
                 "This GitHub App installation is already connected.",
@@ -156,16 +158,81 @@ async def connect_installation_from_callback(
         await db.flush()
 
     await db.refresh(installation)
+    await sync_installation_repositories(db, installation=installation, user_id=user_id)
     return installation
 
 
-async def list_available_repositories(
+async def sync_installation_repositories(
+    db: AsyncSession,
+    *,
+    installation: GitHubInstallation,
+    user_id: str | None = None,
+) -> list[ConnectedRepository]:
+    """Synchronizes all accessible repositories for a GitHub App installation from GitHub."""
+    remote_repos = await github_provider.list_installation_repositories(
+        installation.github_installation_id
+    )
+    existing_repos = list(
+        (
+            await db.execute(
+                select(ConnectedRepository).where(
+                    col(ConnectedRepository.installation_id) == installation.id,
+                    col(ConnectedRepository.team_id) == installation.team_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_by_gh_id = {repo.github_repo_id: repo for repo in existing_repos}
+    remote_by_gh_id = {int(repo["github_repo_id"]): repo for repo in remote_repos}
+    now = datetime.now(UTC)
+
+    for gh_repo_id, existing in existing_by_gh_id.items():
+        if gh_repo_id not in remote_by_gh_id:
+            await db.delete(existing)
+
+    actor_id = user_id or installation.connected_by_id
+    synced: list[ConnectedRepository] = []
+    for gh_repo_id, remote in remote_by_gh_id.items():
+        existing = existing_by_gh_id.get(gh_repo_id)
+        if existing is not None:
+            existing.full_name = str(remote["full_name"])
+            existing.private = bool(remote["private"])
+            existing.html_url = remote["html_url"]
+            existing.updated_at = now
+            db.add(existing)
+            synced.append(existing)
+        else:
+            created = ConnectedRepository(
+                github_repo_id=gh_repo_id,
+                full_name=str(remote["full_name"]),
+                default_branch=str(remote["default_branch"]),
+                private=bool(remote["private"]),
+                html_url=remote["html_url"],
+                team_id=installation.team_id,
+                installation_id=installation.id,
+                connected_by_id=actor_id,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(created)
+            synced.append(created)
+
+    await db.flush()
+    for repo in synced:
+        await db.refresh(repo)
+    return synced
+
+
+async def sync_installation_by_id(
     db: AsyncSession,
     *,
     team_id: str,
     installation_id: UUID,
-) -> list[GitHubAvailableRepository]:
-    """Fetches live repositories accessible to the installation from GitHub."""
+    user_id: str,
+) -> list[ConnectedRepository]:
+    """Refreshes installation metadata and repositories from GitHub for a team."""
     installation = (
         await db.execute(
             select(GitHubInstallation).where(
@@ -177,84 +244,19 @@ async def list_available_repositories(
     if installation is None:
         raise GitHubInstallationNotFound(str(installation_id))
 
-    remote_repos = await github_provider.list_installation_repositories(
-        installation.github_installation_id
-    )
-    connected_ids = set(
-        (
-            await db.execute(
-                select(col(ConnectedRepository.github_repo_id)).where(
-                    col(ConnectedRepository.team_id) == team_id
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
+    remote = await github_provider.get_installation(installation.github_installation_id)
+    installation.account_login = remote["account_login"]
+    installation.account_type = remote["account_type"]
+    installation.avatar_url = remote["avatar_url"]
+    installation.repository_selection = remote["repository_selection"]
+    installation.is_active = remote["is_active"]
+    installation.updated_at = datetime.now(UTC)
+    db.add(installation)
+    await db.flush()
 
-    return [
-        GitHubAvailableRepository(
-            github_repo_id=repo["github_repo_id"],
-            full_name=repo["full_name"],
-            default_branch=repo["default_branch"],
-            private=repo["private"],
-            html_url=repo["html_url"],
-            already_connected=repo["github_repo_id"] in connected_ids,
-        )
-        for repo in remote_repos
-    ]
-
-
-async def connect_repository(
-    db: AsyncSession,
-    *,
-    team_id: str,
-    user_id: str,
-    payload: ConnectedRepositoryCreate,
-) -> ConnectedRepository:
-    """Verifies repo access against GitHub and connects it to the team."""
-    installation = (
-        await db.execute(
-            select(GitHubInstallation).where(
-                col(GitHubInstallation.id) == payload.installation_id,
-                col(GitHubInstallation.team_id) == team_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if installation is None:
-        raise GitHubInstallationNotFound(str(payload.installation_id))
-
-    remote_repos = await github_provider.list_installation_repositories(
-        installation.github_installation_id
+    return await sync_installation_repositories(
+        db, installation=installation, user_id=user_id
     )
-    matched = next(
-        (r for r in remote_repos if r["github_repo_id"] == payload.github_repo_id),
-        None,
-    )
-    if matched is None:
-        raise RepositoryNotFound(str(payload.github_repo_id))
-
-    repository = ConnectedRepository(
-        github_repo_id=matched["github_repo_id"],
-        full_name=matched["full_name"],
-        default_branch=matched["default_branch"],
-        private=matched["private"],
-        html_url=matched["html_url"],
-        team_id=team_id,
-        installation_id=installation.id,
-        connected_by_id=user_id,
-    )
-    db.add(repository)
-    try:
-        await db.flush()
-    except IntegrityError as exc:
-        raise ConflictError(
-            "This repository is already connected to the team.",
-            code=ErrorCode.REPOSITORY_ALREADY_CONNECTED,
-            context={"github_repo_id": payload.github_repo_id},
-        ) from exc
-    await db.refresh(repository)
-    return repository
 
 
 async def update_repository(
@@ -360,7 +362,9 @@ async def handle_github_webhook(
             )
         ).scalar_one_or_none()
         if installation is not None:
-            if action == "removed":
+            if action == "added":
+                await sync_installation_repositories(db, installation=installation)
+            elif action == "removed":
                 removed = event.get("repositories_removed") or []
                 removed_ids = [
                     int(r["id"]) for r in removed if isinstance(r, dict) and "id" in r

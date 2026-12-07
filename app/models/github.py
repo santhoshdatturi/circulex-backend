@@ -99,20 +99,6 @@ class GitHubInstallUrlResponse(SQLModel):
     install_url: str
 
 
-class GitHubAvailableRepository(SQLModel):
-    github_repo_id: int
-    full_name: str
-    default_branch: str
-    private: bool
-    html_url: Optional[str] = None
-    already_connected: bool = False
-
-
-class ConnectedRepositoryCreate(SQLModel):
-    installation_id: UUID
-    github_repo_id: int
-
-
 class ConnectedRepositoryUpdate(SQLModel):
     default_branch: Optional[str] = Field(default=None, min_length=1, max_length=120)
 

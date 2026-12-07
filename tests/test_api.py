@@ -193,34 +193,32 @@ async def test_github_multi_repo_and_circular_workflow(
     assert inst_code.status_code == 200
     assert inst_code.json()["id"] == installation_id
 
-    # 3. Connect multiple repositories from live GitHub list
-    avail_resp = await client.get(
-        f"{API}/github/installations/{installation_id}/available-repositories",
+    # 3. Installed repositories are automatically synchronized from GitHub
+    repos_resp = await client.get(f"{API}/github/repositories", headers=team_headers)
+    assert repos_resp.status_code == 200
+    repos_by_gh_id = {r["github_repo_id"]: r for r in repos_resp.json()}
+    assert set(repos_by_gh_id.keys()) == {112233, 445566}
+    repo1 = repos_by_gh_id[112233]
+    repo2 = repos_by_gh_id[445566]
+
+    # Admin can update custom default branch and re-sync preserves it
+    patch_branch_resp = await client.patch(
+        f"{API}/github/repositories/{repo1['id']}",
+        headers=team_headers,
+        json={"default_branch": "develop"},
+    )
+    assert patch_branch_resp.status_code == 200
+    assert patch_branch_resp.json()["default_branch"] == "develop"
+
+    # Manual re-sync refreshes installation metadata & preserves customized default_branch
+    sync_resp = await client.post(
+        f"{API}/github/installations/{installation_id}/sync",
         headers=team_headers,
     )
-    assert avail_resp.status_code == 200
-    assert len(avail_resp.json()) == 2
-
-    repo1 = (
-        await client.post(
-            f"{API}/github/repositories",
-            headers=team_headers,
-            json={"installation_id": installation_id, "github_repo_id": 112233},
-        )
-    ).json()
-    repo2 = (
-        await client.post(
-            f"{API}/github/repositories",
-            headers=team_headers,
-            json={"installation_id": installation_id, "github_repo_id": 445566},
-        )
-    ).json()
-
-    avail_after = await client.get(
-        f"{API}/github/installations/{installation_id}/available-repositories",
-        headers=team_headers,
-    )
-    assert all(r["already_connected"] for r in avail_after.json())
+    assert sync_resp.status_code == 200
+    assert {r["github_repo_id"] for r in sync_resp.json()} == {112233, 445566}
+    synced_repo1 = next(r for r in sync_resp.json() if r["github_repo_id"] == 112233)
+    assert synced_repo1["default_branch"] == "develop"
 
     # 4. Upload circular PDF to S3 & register circular targeting BOTH repositories
     upload_resp = await client.post(
@@ -435,22 +433,11 @@ async def test_github_marketplace_install_and_webhooks(
         json={"github_installation_id": 987654, "code": "gh_oauth_code_mkt"},
     )
     assert allowed.status_code == 200
-    installation_id = allowed.json()["id"]
 
-    assert (
-        await client.post(
-            f"{API}/github/repositories",
-            headers=team_headers,
-            json={"installation_id": installation_id, "github_repo_id": 112233},
-        )
-    ).status_code == 201
-    assert (
-        await client.post(
-            f"{API}/github/repositories",
-            headers=team_headers,
-            json={"installation_id": installation_id, "github_repo_id": 445566},
-        )
-    ).status_code == 201
+    initial_repos = (
+        await client.get(f"{API}/github/repositories", headers=team_headers)
+    ).json()
+    assert {r["github_repo_id"] for r in initial_repos} == {112233, 445566}
 
     # 2. GitHub webhook signature checks & event sync
     monkeypatch.setattr(settings, "GITHUB_WEBHOOK_SECRET", "")

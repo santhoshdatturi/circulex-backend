@@ -2,7 +2,6 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
-from sqlalchemy import delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
@@ -11,14 +10,11 @@ from app.api.dependencies import (
     get_current_user_id,
     require_team_admin,
 )
-from app.core.errors import RepositoryNotFound
 from app.infrastructure.database import get_db_session
 from app.models.github import (
     ConnectedRepository,
-    ConnectedRepositoryCreate,
     ConnectedRepositoryRead,
     ConnectedRepositoryUpdate,
-    GitHubAvailableRepository,
     GitHubInstallation,
     GitHubInstallationCallbackRequest,
     GitHubInstallationRead,
@@ -77,21 +73,24 @@ async def list_github_installations(
     return [GitHubInstallationRead.model_validate(inst) for inst in installations]
 
 
-@router.get(
-    "/installations/{installation_id}/available-repositories",
-    response_model=list[GitHubAvailableRepository],
+@router.post(
+    "/installations/{installation_id}/sync",
+    response_model=list[ConnectedRepositoryRead],
 )
-async def list_available_repositories(
+async def sync_installation_repositories(
     installation_id: UUID,
-    team_id: Annotated[str, Depends(get_current_team_id)],
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    team_id: Annotated[str, Depends(require_team_admin)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[GitHubAvailableRepository]:
-    """Lists live repositories accessible under a linked GitHub App installation."""
-    return await github_service.list_available_repositories(
+) -> list[ConnectedRepositoryRead]:
+    """Re-synchronizes accessible repositories for a linked GitHub App installation."""
+    repositories = await github_service.sync_installation_by_id(
         db,
         team_id=team_id,
         installation_id=installation_id,
+        user_id=user_id,
     )
+    return [ConnectedRepositoryRead.model_validate(repo) for repo in repositories]
 
 
 @router.delete(
@@ -109,27 +108,6 @@ async def disconnect_github_installation(
         team_id=team_id,
         installation_id=installation_id,
     )
-
-
-@router.post(
-    "/repositories",
-    response_model=ConnectedRepositoryRead,
-    status_code=status.HTTP_201_CREATED,
-)
-async def connect_repository(
-    payload: ConnectedRepositoryCreate,
-    user_id: Annotated[str, Depends(get_current_user_id)],
-    team_id: Annotated[str, Depends(require_team_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ConnectedRepositoryRead:
-    """Connects a repository accessible via a linked GitHub App installation."""
-    repository = await github_service.connect_repository(
-        db,
-        team_id=team_id,
-        user_id=user_id,
-        payload=payload,
-    )
-    return ConnectedRepositoryRead.model_validate(repository)
 
 
 @router.get("/repositories", response_model=list[ConnectedRepositoryRead])
@@ -163,25 +141,3 @@ async def update_connected_repository(
         payload=payload,
     )
     return ConnectedRepositoryRead.model_validate(repository)
-
-
-@router.delete(
-    "/repositories/{repository_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-async def disconnect_repository(
-    repository_id: UUID,
-    team_id: Annotated[str, Depends(require_team_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> None:
-    stmt = (
-        sa_delete(ConnectedRepository)
-        .where(
-            col(ConnectedRepository.id) == repository_id,
-            col(ConnectedRepository.team_id) == team_id,
-        )
-        .returning(col(ConnectedRepository.id))
-    )
-    deleted_id = (await db.execute(stmt)).scalar_one_or_none()
-    if deleted_id is None:
-        raise RepositoryNotFound(str(repository_id))
