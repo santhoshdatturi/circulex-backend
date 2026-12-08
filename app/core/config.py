@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     CLEANUP_WEBHOOK_SECRET: str = ""
     STALE_FILE_MAX_AGE_MINUTES: int = 60
 
+    # MCP Connections
+    MCP_ENCRYPTION_KEYS: str = ""
+
     # Circulex GitHub App
     GITHUB_APP_CLIENT_ID: str = ""
     GITHUB_APP_CLIENT_SECRET: str = ""

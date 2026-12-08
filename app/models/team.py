@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from app.models.circular import RegulatoryCircular
     from app.models.file import StoredFile
     from app.models.github import ConnectedRepository, GitHubInstallation
+    from app.models.mcp import McpServer
 
 
 class TeamBase(SQLModel):
@@ -40,6 +41,10 @@ class Team(TeamBase, table=True):
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
     repositories: List["ConnectedRepository"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    mcp_servers: List["McpServer"] = Relationship(
         back_populates="team",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )

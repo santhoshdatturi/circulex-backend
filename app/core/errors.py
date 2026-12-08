@@ -19,6 +19,12 @@ class ErrorCode(StrEnum):
     GITHUB_INSTALLATION_CONFLICT = "github_installation_conflict"
     REPOSITORY_NOT_FOUND = "repository_not_found"
     REPOSITORY_ALREADY_CONNECTED = "repository_already_connected"
+    MCP_SERVER_NOT_FOUND = "mcp_server_not_found"
+    MCP_SERVER_CONFLICT = "mcp_server_conflict"
+    MCP_UNSAFE_URL = "mcp_unsafe_url"
+    MCP_ENCRYPTION_UNAVAILABLE = "mcp_encryption_unavailable"
+    MCP_AUTH_FAILED = "mcp_auth_failed"
+    MCP_CONNECTION_FAILED = "mcp_connection_failed"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
     STORAGE_UNAVAILABLE = "storage_unavailable"
@@ -194,4 +200,13 @@ class RepositoryNotFound(NotFoundError):
             "Connected repository not found.",
             code=ErrorCode.REPOSITORY_NOT_FOUND,
             context={"repository_id": repository_id},
+        )
+
+
+class McpServerNotFound(NotFoundError):
+    def __init__(self, server_id: str) -> None:
+        super().__init__(
+            "MCP server not found.",
+            code=ErrorCode.MCP_SERVER_NOT_FOUND,
+            context={"server_id": server_id},
         )

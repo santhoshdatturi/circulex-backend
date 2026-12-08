@@ -29,6 +29,19 @@ from app.models.github import (
     GitHubInstallationRead,
     GitHubInstallUrlResponse,
 )
+from app.models.mcp import (
+    McpAuthConfigInput,
+    McpAuthType,
+    McpServer,
+    McpServerBase,
+    McpServerCreate,
+    McpServerRead,
+    McpServerStatus,
+    McpServerTestResponse,
+    McpServerUpdate,
+    McpToolInfo,
+    McpTransport,
+)
 from app.models.team import Team, TeamBase, TeamRead
 from app.models.user import SessionResponse, User, UserBase, UserRead
 
@@ -54,6 +67,17 @@ __all__ = [
     "GitHubInstallationCallbackRequest",
     "GitHubInstallationRead",
     "GitHubInstallUrlResponse",
+    "McpAuthConfigInput",
+    "McpAuthType",
+    "McpServer",
+    "McpServerBase",
+    "McpServerCreate",
+    "McpServerRead",
+    "McpServerStatus",
+    "McpServerTestResponse",
+    "McpServerUpdate",
+    "McpToolInfo",
+    "McpTransport",
     "RegulatoryCircular",
     "SessionResponse",
     "StoredFile",

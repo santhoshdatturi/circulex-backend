@@ -1,14 +1,18 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
+import socket
 import time
 from typing import Any, Dict, Mapping, Optional
+from urllib.parse import urlsplit
 
 from clerk_backend_api import Clerk
 from clerk_backend_api.security import VerifyTokenOptions, verify_token_async
 from clerk_backend_api.security.types import TokenVerificationError
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from svix.webhooks import Webhook, WebhookVerificationError
 
 from app.core.config import settings
@@ -272,3 +276,133 @@ def verify_cleanup_webhook(authorization: Optional[str]) -> None:
     token = authorization.removeprefix("Bearer ").strip()
     if not token or not hmac.compare_digest(token, secret):
         raise ValueError("Invalid cleanup webhook authorization.")
+
+
+_DEV_ENVS = ("development", "local", "test")
+_mcp_dev_key_warned = False
+
+
+def _get_mcp_fernet() -> MultiFernet:
+    """Returns a MultiFernet instance built from MCP_ENCRYPTION_KEYS (comma-separated)."""
+    global _mcp_dev_key_warned
+    raw_keys = [k.strip() for k in settings.MCP_ENCRYPTION_KEYS.split(",") if k.strip()]
+    if not raw_keys:
+        if settings.ENV in _DEV_ENVS:
+            if not _mcp_dev_key_warned:
+                logger.warning(
+                    "MCP_ENCRYPTION_KEYS is not set; using derived development fallback key."
+                )
+                _mcp_dev_key_warned = True
+            seed = (
+                settings.CLERK_SECRET_KEY or "circulex-dev-mcp-encryption-key"
+            ).encode("utf-8")
+            derived = base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
+            return MultiFernet([Fernet(derived)])
+        raise RuntimeError("MCP_ENCRYPTION_KEYS is not configured.")
+
+    try:
+        fernets = [Fernet(key.encode("utf-8")) for key in raw_keys]
+    except Exception as exc:
+        raise RuntimeError(
+            "MCP_ENCRYPTION_KEYS contains an invalid Fernet key."
+        ) from exc
+    return MultiFernet(fernets)
+
+
+def encrypt_mcp_secret_payload(payload: Mapping[str, Any]) -> str:
+    """Encrypts sensitive MCP credentials as a UTF-8 Fernet token."""
+    fernet = _get_mcp_fernet()
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return fernet.encrypt(raw).decode("ascii")
+
+
+def decrypt_mcp_secret_payload(ciphertext: str) -> Dict[str, Any]:
+    """Decrypts stored MCP credentials back into a dictionary."""
+    fernet = _get_mcp_fernet()
+    try:
+        plaintext = fernet.decrypt(ciphertext.encode("ascii"))
+        data = json.loads(plaintext.decode("utf-8"))
+    except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Stored MCP credentials could not be decrypted.") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Invalid encrypted MCP credential payload.")
+    return data
+
+
+def _is_disallowed_ip(ip_str: str, *, allow_localhost: bool) -> bool:
+    addr = ipaddress.ip_address(ip_str)
+    if addr.is_loopback and allow_localhost:
+        return False
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _resolve_host_ips(hostname: str, port: int) -> list[str]:
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    return list({str(info[4][0]) for info in infos})
+
+
+def validate_external_http_url(url: str) -> str:
+    """
+    Validates an external MCP/OAuth URL against SSRF targets.
+    Enforces HTTPS outside development/test localhost, rejects embedded credentials,
+    and blocks loopback, RFC1918 private, and cloud metadata IPs.
+    """
+    normalized = url.strip()
+    parsed = urlsplit(normalized)
+    if parsed.username or parsed.password or parsed.fragment:
+        raise ValueError("URL must not contain credentials or fragments.")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError("URL must include a valid hostname.")
+
+    is_dev_env = settings.ENV in _DEV_ENVS
+    is_local_host = hostname in ("localhost", "127.0.0.1", "::1")
+
+    if parsed.scheme == "https":
+        pass
+    elif parsed.scheme == "http" and is_dev_env and is_local_host:
+        pass
+    else:
+        raise ValueError("Only HTTPS endpoints are permitted.")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    allow_localhost = is_dev_env and is_local_host
+
+    # Direct IP literal check
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        if _is_disallowed_ip(hostname, allow_localhost=allow_localhost):
+            raise ValueError("Endpoint IP address is not allowed.")
+        return normalized
+
+    if not allow_localhost and (
+        hostname == "localhost"
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        raise ValueError("Internal hostnames are not allowed.")
+
+    # Resolve hostname when reachable; avoid breaking offline unit tests when ENV=test
+    try:
+        resolved_ips = _resolve_host_ips(hostname, port)
+    except OSError:
+        if settings.ENV == "test":
+            return normalized
+        raise ValueError("Endpoint hostname could not be resolved.")
+
+    for ip_str in resolved_ips:
+        if _is_disallowed_ip(ip_str, allow_localhost=allow_localhost):
+            raise ValueError("Endpoint resolves to a restricted network address.")
+
+    return normalized
