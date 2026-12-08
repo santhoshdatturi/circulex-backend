@@ -4,6 +4,7 @@ Mandatory conventions for database models, schemas, queries, sessions, and migra
 
 ## 1. Models & Schemas
 - **Table Models vs. API Schemas:** Persistence models use `table=True` in `app/models/` and inherit from a shared `*Base(SQLModel)` class. API request/response schemas (`*Create`, `*Update`, `*Read`) inherit from `*Base` or `SQLModel` without `table=True`.
+- **Enums via `CHECK` Constraints:** Define Python `StrEnum`s directly on SQLModel columns via `sa.Enum(..., native_enum=False, create_constraint=True, values_callable=lambda cls: [m.value for m in cls])` instead of PostgreSQL native `ENUM` types.
 - **UTC Timestamps:** Always store timezone-aware UTC datetimes via `datetime.now(UTC)`.
 - **Export Registration:** Re-export all `table=True` models from `app/models/__init__.py` so Alembic's `env.py` discovers every table automatically.
 

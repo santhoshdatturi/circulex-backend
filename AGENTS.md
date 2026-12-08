@@ -27,6 +27,8 @@ Mandatory rules for all AI agents working in this repository.
 
 ## 4. Conventions, Architecture & Clarity
 
+- **Think End-to-End & Follow Standards:** Design features around how they will be used in the end and how they connect across all parts of the system, keeping user-owned settings separate from dynamic external state. Solve implementation problems using standardized approaches, official packages/SDKs, and established project conventions and rules rather than ad-hoc custom logic.
+- **Runtime Boundaries:** Keep control-plane APIs decoupled from isolated agent execution runtimes; never add runtime-to-backend callbacks unless explicitly requested.
 - **Architecture & Layering:** Follow established project patterns. API routers handle HTTP concerns and simple straightforward queries; services handle complex joins, business workflows, and external integrations; infrastructure modules wrap DB, storage, and external providers. Never introduce competing architectural styles, unnecessary abstraction layers, or foreign directory structures.
 - **Consistency:** Reuse existing naming conventions, error handling, dependency injection, and module organization before introducing new patterns.
 - **Clarify When Confused or Contradicted:** If a requirement, file path, or instruction is ambiguous or contradicts established conventions, ask the developer before making assumptions.
@@ -59,3 +61,4 @@ When designing, building, or modifying SQLModel table models, Pydantic schemas, 
 - **Never Expose Internal Infrastructure in HTTP Responses:** Never include server filesystem paths, `.env`/secret names, configuration state (`credentials not configured`, `key file not found`), `str(exc)`, stack traces, SQL errors, or provider/bucket internals in `AppError.safe_message` or any HTTP JSON response.
 - **Log Internals Privately via `context`:** Pass debugging details only in `context={...}` so [error_handlers.py](app/api/error_handlers.py) logs them server-side while returning a safe, generic `safe_message` (e.g. `"GitHub integration is temporarily unavailable."`).
 - **Use Explicit `ErrorCode` Values:** Add semantic `ErrorCode` entries in `app/core/errors.py` for expected failure cases so clients map localized/user-friendly copy purely by `code` and HTTP status rather than parsing backend strings.
+- **Secret & SSRF Hygiene:** Encrypt third-party credentials at rest via `app.core.security`, store only non-secret display metadata in JSON, and validate user-supplied URLs against SSRF before outbound requests.
