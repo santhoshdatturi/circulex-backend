@@ -1,12 +1,16 @@
 import base64
+import logging
 import shlex
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator
+from typing import Any
 
 import aioboto3
+from botocore.exceptions import ClientError
 
 from app.core.config import settings
 
+logger = logging.getLogger(__name__)
 _session: aioboto3.Session | None = None
 
 
@@ -38,6 +42,7 @@ def build_sandbox_user_data(
     circular_id: str,
     s3_object_key: str,
     temporal_task_queue: str,
+    sandbox_api_jwt: str = "",
 ) -> str:
     """Builds a base64-encoded cloud-init script to bootstrap circulex-agent-runtime."""
     runtime_repo = settings.EC2_AGENT_RUNTIME_REPO_URL.strip()
@@ -51,6 +56,8 @@ def build_sandbox_user_data(
         f"AWS_REGION={shlex.quote(settings.AWS_REGION)}",
         f"AWS_S3_BUCKET_NAME={shlex.quote(settings.AWS_S3_BUCKET_NAME)}",
         f"CIRCULAR_S3_KEY={shlex.quote(s3_object_key)}",
+        f"BACKEND_API_URL={shlex.quote(settings.BACKEND_API_URL.rstrip('/'))}",
+        f"SANDBOX_API_JWT={shlex.quote(sandbox_api_jwt)}",
         f"TEMPORAL_ADDRESS={shlex.quote(settings.TEMPORAL_ADDRESS)}",
         f"TEMPORAL_NAMESPACE={shlex.quote(settings.TEMPORAL_NAMESPACE)}",
         f"TEMPORAL_TASK_QUEUE={shlex.quote(temporal_task_queue)}",
@@ -109,6 +116,30 @@ def build_sandbox_user_data(
     return base64.b64encode(script.encode("utf-8")).decode("ascii")
 
 
+def _dedupe_non_empty(values: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        normalized = value.strip()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def _candidate_instance_types(primary_type: str | None) -> list[str]:
+    return _dedupe_non_empty(
+        (
+            primary_type or settings.EC2_SANDBOX_INSTANCE_TYPE,
+            settings.EC2_SANDBOX_INSTANCE_TYPE,
+            *settings.EC2_SANDBOX_FALLBACK_INSTANCE_TYPES,
+        )
+    )
+
+
+def _candidate_subnets() -> list[str | None]:
+    subnets = _dedupe_non_empty(settings.EC2_SANDBOX_SUBNET_IDS)
+    return list(subnets) if subnets else [None]
+
+
 async def provision_sandbox_instance(
     *,
     circular_id: str,
@@ -116,6 +147,7 @@ async def provision_sandbox_instance(
     s3_object_key: str,
     temporal_task_queue: str,
     instance_type: str | None = None,
+    sandbox_api_jwt: str = "",
 ) -> dict[str, Any]:
     """Launches an isolated EC2 sandbox instance for a regulatory circular."""
     if not settings.EC2_LAUNCH_TEMPLATE_ID and not settings.EC2_SANDBOX_AMI_ID:
@@ -123,17 +155,20 @@ async def provision_sandbox_instance(
             "Either EC2_LAUNCH_TEMPLATE_ID or EC2_SANDBOX_AMI_ID must be configured."
         )
 
-    chosen_type = instance_type or settings.EC2_SANDBOX_INSTANCE_TYPE
+    candidate_types = _candidate_instance_types(instance_type)
+    if not candidate_types:
+        raise ValueError("No EC2 sandbox instance type configured.")
+    candidate_subnets = _candidate_subnets()
     user_data_b64 = build_sandbox_user_data(
         circular_id=circular_id,
         s3_object_key=s3_object_key,
         temporal_task_queue=temporal_task_queue,
+        sandbox_api_jwt=sandbox_api_jwt,
     )
 
     params: dict[str, Any] = {
         "MinCount": 1,
         "MaxCount": 1,
-        "InstanceType": chosen_type,
         "UserData": user_data_b64,
         "TagSpecifications": [
             {
@@ -158,8 +193,6 @@ async def provision_sandbox_instance(
             "Version": "$Latest",
         }
     else:
-        if settings.EC2_SANDBOX_SUBNET_ID:
-            params["SubnetId"] = settings.EC2_SANDBOX_SUBNET_ID
         if settings.EC2_SANDBOX_SECURITY_GROUP_IDS:
             params["SecurityGroupIds"] = settings.EC2_SANDBOX_SECURITY_GROUP_IDS
         if settings.EC2_SANDBOX_INSTANCE_PROFILE_ARN:
@@ -178,8 +211,39 @@ async def provision_sandbox_instance(
             }
         ]
 
+    resp: dict[str, Any] | None = None
+    chosen_type = candidate_types[0]
+    last_capacity_error: ClientError | None = None
+
     async with get_ec2_client() as ec2:
-        resp = await ec2.run_instances(**params)
+        for candidate_type in candidate_types:
+            for candidate_subnet in candidate_subnets:
+                attempt_params = {**params, "InstanceType": candidate_type}
+                if candidate_subnet:
+                    attempt_params["SubnetId"] = candidate_subnet
+                try:
+                    resp = await ec2.run_instances(**attempt_params)
+                    chosen_type = candidate_type
+                    break
+                except ClientError as exc:
+                    if (
+                        exc.response.get("Error", {}).get("Code")
+                        != "InsufficientInstanceCapacity"
+                    ):
+                        raise
+                    last_capacity_error = exc
+                    logger.warning(
+                        "EC2 capacity unavailable for instance_type=%s subnet_id=%s; trying next fallback",
+                        candidate_type,
+                        candidate_subnet or "auto",
+                    )
+            if resp is not None:
+                break
+
+    if resp is None:
+        raise last_capacity_error or RuntimeError(
+            "EC2 RunInstances failed without a response."
+        )
 
     instance = resp["Instances"][0]
     return {

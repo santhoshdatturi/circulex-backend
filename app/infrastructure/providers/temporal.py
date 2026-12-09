@@ -1,4 +1,5 @@
 import logging
+from datetime import timedelta
 from typing import Any, Optional
 
 from temporalio.client import Client
@@ -51,6 +52,7 @@ async def start_circular_workflow(payload: CircularWorkflowInput) -> str:
         payload,
         id=workflow_id,
         task_queue=settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
+        execution_timeout=timedelta(days=payload.pr_review_timeout_days + 2),
     )
     return workflow_id
 

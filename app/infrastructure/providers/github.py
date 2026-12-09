@@ -1,7 +1,7 @@
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import httpx
 import jwt
@@ -71,11 +71,12 @@ async def _github_request(
     *,
     token: str,
     scheme: str = "Bearer",
+    json_body: dict[str, Any] | None = None,
     allow_404: bool = False,
 ) -> tuple[int, Any]:
     headers = {**_GITHUB_HEADERS, "Authorization": f"{scheme} {token}"}
     async with httpx.AsyncClient(base_url=GITHUB_API_BASE, timeout=15.0) as client:
-        response = await client.request(method, path, headers=headers)
+        response = await client.request(method, path, headers=headers, json=json_body)
 
     if response.status_code == 404 and allow_404:
         return 404, None
@@ -112,18 +113,43 @@ async def get_installation(github_installation_id: int) -> dict[str, Any]:
     }
 
 
-async def create_installation_access_token(github_installation_id: int) -> str:
-    """Exchanges the App JWT for a 1-hour installation access token."""
+class ScopedInstallationToken(TypedDict):
+    token: str
+    expires_at: str
+
+
+async def create_scoped_installation_access_token(
+    github_installation_id: int,
+    *,
+    repository_ids: list[int] | None = None,
+) -> ScopedInstallationToken:
+    """
+    Exchanges the App JWT for a 1-hour installation access token,
+    optionally scoped strictly to the specified GitHub repository IDs.
+    """
     app_jwt = create_app_jwt()
+    body: dict[str, Any] | None = (
+        {"repository_ids": repository_ids} if repository_ids else None
+    )
     status_code, data = await _github_request(
         "POST",
         f"/app/installations/{github_installation_id}/access_tokens",
         token=app_jwt,
+        json_body=body,
         allow_404=True,
     )
     if status_code == 404 or not isinstance(data, dict) or "token" not in data:
         raise GitHubInstallationNotFound(str(github_installation_id))
-    return str(data["token"])
+    return {
+        "token": str(data["token"]),
+        "expires_at": str(data.get("expires_at") or ""),
+    }
+
+
+async def create_installation_access_token(github_installation_id: int) -> str:
+    """Exchanges the App JWT for a 1-hour installation access token."""
+    result = await create_scoped_installation_access_token(github_installation_id)
+    return result["token"]
 
 
 async def list_installation_repositories(

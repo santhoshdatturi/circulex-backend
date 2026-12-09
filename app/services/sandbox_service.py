@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from collections import defaultdict
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -6,13 +8,69 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.core.config import settings
-from app.core.errors import DependencyUnavailable, ErrorCode
+from app.core.errors import (
+    DependencyUnavailable,
+    ErrorCode,
+    Forbidden,
+    SandboxNotFound,
+)
+from app.core.security import create_sandbox_jwt
+from app.infrastructure.providers import github as github_provider
 from app.infrastructure.providers import temporal as temporal_provider
-from app.models.circular import CircularStatus, RegulatoryCircular
-from app.models.sandbox import SandboxInstance, SandboxStatus
-from app.workflows.contracts import CircularWorkflowInput
+from app.models.circular import CircularRepository, CircularStatus, RegulatoryCircular
+from app.models.github import ConnectedRepository, GitHubInstallation
+from app.models.sandbox import SandboxInstance, SandboxStatus, ScopedGitHubTokenItem
+from app.workflows.contracts import CircularWorkflowInput, TargetRepositorySpec
 
 logger = logging.getLogger(__name__)
+
+_INACTIVE_SANDBOX_STATUSES = (
+    SandboxStatus.TERMINATING,
+    SandboxStatus.TERMINATED,
+    SandboxStatus.FAILED,
+)
+
+
+async def _load_target_repositories(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    repository_ids: list[UUID],
+) -> list[TargetRepositorySpec]:
+    if not repository_ids:
+        return []
+
+    rows = (
+        await db.execute(
+            select(ConnectedRepository, GitHubInstallation)
+            .join(
+                GitHubInstallation,
+                col(ConnectedRepository.installation_id) == col(GitHubInstallation.id),
+            )
+            .where(
+                col(ConnectedRepository.team_id) == team_id,
+                col(ConnectedRepository.id).in_(repository_ids),
+            )
+        )
+    ).all()
+
+    by_id = {repo.id: (repo, inst) for repo, inst in rows}
+    specs: list[TargetRepositorySpec] = []
+    for repo_id in repository_ids:
+        pair = by_id.get(repo_id)
+        if pair is None:
+            continue
+        repo, inst = pair
+        specs.append(
+            TargetRepositorySpec(
+                repository_id=str(repo.id),
+                github_repo_id=repo.github_repo_id,
+                full_name=repo.full_name,
+                default_branch=repo.default_branch,
+                github_installation_id=inst.github_installation_id,
+            )
+        )
+    return specs
 
 
 async def start_circular_sandbox(
@@ -52,15 +110,26 @@ async def start_circular_sandbox(
 
     await db.flush()
 
+    target_repos = await _load_target_repositories(
+        db, team_id=circular.team_id, repository_ids=repository_ids
+    )
+    sandbox_api_jwt = create_sandbox_jwt(
+        str(circular.id),
+        circular.team_id,
+        ttl_seconds=(settings.TEMPORAL_PR_REVIEW_TIMEOUT_DAYS + 1) * 86400,
+    )
+
     workflow_input = CircularWorkflowInput(
         circular_id=str(circular.id),
         team_id=circular.team_id,
         s3_object_key=s3_object_key,
         sandbox_task_queue=task_queue,
-        repository_ids=[str(rid) for rid in repository_ids],
+        sandbox_api_jwt=sandbox_api_jwt,
+        repositories=target_repos,
         instance_type=sandbox.instance_type,
         stop_on_pr_wait=settings.EC2_SANDBOX_STOP_ON_PR_WAIT,
         boot_timeout_seconds=settings.TEMPORAL_SANDBOX_BOOT_TIMEOUT_SECONDS,
+        pr_review_timeout_days=settings.TEMPORAL_PR_REVIEW_TIMEOUT_DAYS,
     )
 
     try:
@@ -80,4 +149,88 @@ async def start_circular_sandbox(
     db.add(circular)
     await db.flush()
     await db.refresh(sandbox)
+    return sandbox
+
+
+async def mint_github_tokens_for_sandbox(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> list[ScopedGitHubTokenItem]:
+    """
+    Mints short-lived (1-hour), repository-scoped GitHub installation tokens
+    for an active sandbox's target repositories.
+    """
+    sandbox = await get_sandbox_by_circular(
+        db, circular_id=circular_id, team_id=team_id
+    )
+    if sandbox.status in _INACTIVE_SANDBOX_STATUSES:
+        raise Forbidden("Sandbox is no longer active.")
+
+    rows = (
+        await db.execute(
+            select(ConnectedRepository, GitHubInstallation)
+            .join(
+                CircularRepository,
+                col(CircularRepository.repository_id) == col(ConnectedRepository.id),
+            )
+            .join(
+                GitHubInstallation,
+                col(ConnectedRepository.installation_id) == col(GitHubInstallation.id),
+            )
+            .where(
+                col(CircularRepository.circular_id) == circular_id,
+                col(CircularRepository.team_id) == team_id,
+            )
+        )
+    ).all()
+
+    repos_by_installation: dict[int, list[ConnectedRepository]] = defaultdict(list)
+    for repo, inst in rows:
+        if inst.is_active:
+            repos_by_installation[inst.github_installation_id].append(repo)
+
+    installations = list(repos_by_installation.items())
+    if not installations:
+        return []
+
+    minted_tokens = await asyncio.gather(
+        *(
+            github_provider.create_scoped_installation_access_token(
+                gh_installation_id,
+                repository_ids=[r.github_repo_id for r in repos],
+            )
+            for gh_installation_id, repos in installations
+        )
+    )
+    return [
+        ScopedGitHubTokenItem(
+            github_installation_id=gh_installation_id,
+            token=minted["token"],
+            expires_at=minted["expires_at"],
+            repositories=[r.full_name for r in repos],
+        )
+        for (gh_installation_id, repos), minted in zip(
+            installations, minted_tokens, strict=True
+        )
+    ]
+
+
+async def get_sandbox_by_circular(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> SandboxInstance:
+    sandbox = (
+        await db.execute(
+            select(SandboxInstance).where(
+                col(SandboxInstance.circular_id) == circular_id,
+                col(SandboxInstance.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if sandbox is None:
+        raise SandboxNotFound(str(circular_id))
     return sandbox

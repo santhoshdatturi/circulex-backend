@@ -23,10 +23,12 @@ Canonical record of product, security, and infrastructure decisions governing `c
 - **Decision:** All teams share one global S3 bucket partitioned by scope (`circulars/`, `reports/`, `users/`). Sandboxes receive only the circular ID and S3 object key, with read-only access to `circulars/*`, read/write access to `reports/*`, and read access to the sandbox SSM parameter prefix. Backend and sandbox IAM identities are strictly separated.
 - **Rationale:** Enforces least privilege so sandboxes cannot delete source circulars, access unrelated storage scopes, or modify AWS infrastructure.
 
-## 6. Golden AMI & Private Runtime Delivery
-- **Decision:** Base tooling (Ubuntu 24.04 LTS, `awscli`, `uv`, `mise`, `strands-agents/box`, `goose`, Python 3.12) is baked into a Golden AMI via Packer (`infra/packer/sandbox.pkr.hcl`), while instance sizing (`c7i-flex.large`) and VPC networking live in the EC2 Launch Template (`EC2_LAUNCH_TEMPLATE_ID`).
-- **Private Repo Access:** `circulex-agent-runtime` is pulled using a read-only `ed25519` GitHub Deploy Key stored in AWS SSM Parameter Store (`/circulex/sandbox/github-deploy-key`, `SecureString`).
-- **Rationale:** Separates immutable OS tooling from per-environment sizing/networking, and uses free-tier SSM `SecureString` storage so no secrets are baked into the AMI.
+## 6. Golden AMI, Multi-AZ Launch & Private Runtime Delivery
+- **Decision:** Base tooling (Ubuntu 24.04 LTS, `awscli`, `uv`, `mise`, `strands-agents/box`, `goose`, Python 3.12) is baked into a Golden AMI via Packer (`infra/packer/sandbox.pkr.hcl`), while the EC2 Launch Template (`EC2_LAUNCH_TEMPLATE_ID`) defines security group, IAM profile, and EBS sizing without pinning a single AZ subnet. See [EC2_SANDBOX_BOOTSTRAP.md](./EC2_SANDBOX_BOOTSTRAP.md) for the exact `UserData` commands and `systemd` setup.
+- **Multi-AZ & Capacity Fallback:** `provision_sandbox_instance` tries `EC2_SANDBOX_SUBNET_IDS` across Availability Zones and falls back across `EC2_SANDBOX_FALLBACK_INSTANCE_TYPES` (`x86_64` Free Tier sizes) on `InsufficientInstanceCapacity`.
+- **Private Repo & Scoped GitHub Access:** `circulex-agent-runtime` is pulled using a read-only `ed25519` GitHub Deploy Key stored in AWS SSM Parameter Store (`/circulex/sandbox/github-deploy-key`, `SecureString`). For target bank repositories, sandboxes receive a circular-scoped `SANDBOX_API_JWT` and exchange it on demand at `POST /v1/internal/sandboxes/{circular_id}/github-token` for 1-hour installation tokens scoped strictly to the circular's repository IDs.
+- **Retry on Failure:** Failed circulars (`status=failed`) can be restarted via `POST /v1/circulars/{circular_id}/retry`, which resets failed/in-progress `CircularRepository` and `SandboxInstance` states and restarts the Temporal workflow.
+- **Rationale:** Separates immutable OS tooling from AZ/capacity selection, avoids baking secrets into AMIs or exposing broad GitHub tokens to sandboxes, and lets users recover cleanly from transient sandbox failures.
 
 ## 7. Data Modeling & Naming Standards
 - **Decision:** Database enums use `CHECK` constraints via `check_enum()` (`app/models/common.py`) per `docs/DATABASE_RULES.md`, and `table=True` SQLModel entities remain separated from API `*Read` schemas.

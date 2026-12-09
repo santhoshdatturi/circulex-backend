@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     ENV: str = "production"
     DEBUG: bool = False
     API_V1_STR: str = "/v1"
+    BACKEND_API_URL: str = "http://localhost:8000"  # Reachable backend URL injected into EC2 sandbox.env for on-demand token requests
     CORS_ORIGINS: List[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
@@ -62,8 +63,17 @@ class Settings(BaseSettings):
     EC2_SANDBOX_AMI_ID: str = (
         ""  # Golden AMI ID built from infra/packer/sandbox.pkr.hcl
     )
-    EC2_SANDBOX_INSTANCE_TYPE: str = "t3.medium"  # Default EC2 size per sandbox
-    EC2_SANDBOX_SUBNET_ID: str = ""  # Private subnet ID for isolated sandboxes
+    EC2_SANDBOX_INSTANCE_TYPE: str = "c7i-flex.large"  # Primary EC2 size per sandbox
+    EC2_SANDBOX_FALLBACK_INSTANCE_TYPES: List[str] = [
+        "m7i-flex.large",
+        "t8i.small",
+        "t3.small",
+        "t8i.micro",
+        "t3.micro",
+    ]  # x86_64 Free Tier fallback sizes tried on InsufficientInstanceCapacity
+    EC2_SANDBOX_SUBNET_IDS: List[
+        str
+    ] = []  # Multi-AZ subnet IDs tried in order on capacity shortages
     EC2_SANDBOX_SECURITY_GROUP_IDS: List[str] = []  # Security groups (0 inbound rules)
     EC2_SANDBOX_INSTANCE_PROFILE_ARN: str = (
         ""  # IAM Role ARN for S3/Secrets access inside EC2
@@ -73,6 +83,9 @@ class Settings(BaseSettings):
     EC2_AGENT_RUNTIME_REPO_URL: str = ""
     # If true, stops EC2 while waiting for GitHub PR review (saves compute cost, adds ~30-60s resume)
     EC2_SANDBOX_STOP_ON_PR_WAIT: bool = True
+
+    # HMAC-SHA256 secret used to sign/verify internal API JWTs issued to EC2 sandboxes
+    SANDBOX_JWT_SECRET: str = ""
 
     # Temporal Durable Execution (Orchestration between Backend, Control-Plane Worker & EC2 Sandbox)
     TEMPORAL_ADDRESS: str = (
@@ -88,6 +101,9 @@ class Settings(BaseSettings):
     )
     TEMPORAL_SANDBOX_BOOT_TIMEOUT_SECONDS: int = (
         300  # Max seconds to wait for EC2 boot + worker poll
+    )
+    TEMPORAL_PR_REVIEW_TIMEOUT_DAYS: int = (
+        14  # Max days workflow waits for PR merge/close before terminating EC2
     )
 
     def resolve_github_private_key_path(self) -> Path | None:

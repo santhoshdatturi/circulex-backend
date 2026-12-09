@@ -2,15 +2,34 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class TargetRepositorySpec:
+    repository_id: str
+    github_repo_id: int
+    full_name: str
+    default_branch: str
+    github_installation_id: int
+
+
+@dataclass
+class PullRequestResult:
+    repository_id: str
+    branch_name: str
+    pr_number: int
+    pr_url: str
+
+
+@dataclass
 class CircularWorkflowInput:
     circular_id: str
     team_id: str
     s3_object_key: str
     sandbox_task_queue: str
-    repository_ids: list[str] = field(default_factory=list)
+    sandbox_api_jwt: str = ""
+    repositories: list[TargetRepositorySpec] = field(default_factory=list)
     instance_type: str = "t3.medium"
     stop_on_pr_wait: bool = True
     boot_timeout_seconds: int = 300
+    pr_review_timeout_days: int = 14
 
 
 @dataclass
@@ -20,6 +39,7 @@ class ProvisionSandboxInput:
     s3_object_key: str
     sandbox_task_queue: str
     instance_type: str
+    sandbox_api_jwt: str = ""
 
 
 @dataclass
@@ -50,7 +70,7 @@ class PrClosedSignal:
 class RunCompliancePipelineInput:
     circular_id: str
     s3_object_key: str
-    repository_ids: list[str] = field(default_factory=list)
+    repositories: list[TargetRepositorySpec] = field(default_factory=list)
 
 
 @dataclass
@@ -67,3 +87,9 @@ class UpdateCircularStatusInput:
     circular_id: str
     status: str
     error_message: str | None = None
+
+
+@dataclass
+class RecordCircularPullRequestsInput:
+    circular_id: str
+    pull_requests: list[PullRequestResult] = field(default_factory=list)

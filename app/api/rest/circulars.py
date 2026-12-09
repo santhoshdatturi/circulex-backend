@@ -113,6 +113,21 @@ async def update_circular(
     return CircularRead.model_validate(updated)
 
 
+@router.post("/{circular_id}/retry", response_model=CircularRead)
+async def retry_circular(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(require_team_analyst)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> CircularRead:
+    """Restarts sandbox processing for a failed regulatory circular."""
+    circular = await circular_service.retry_circular(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    return CircularRead.model_validate(circular)
+
+
 @router.delete("/{circular_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_circular(
     circular_id: UUID,

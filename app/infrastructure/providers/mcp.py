@@ -131,13 +131,15 @@ async def inspect_mcp_server(
     try:
         async with create_mcp_http_client(headers=headers) as http_client:
             http_client.event_hooks["response"].append(_capture_auth_status)
-            async with streamable_http_client(
-                validated_url,
-                http_client=http_client,
-            ) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    init_result = await session.initialize()
-                    tools_result = await session.list_tools()
+            async with (
+                streamable_http_client(
+                    validated_url,
+                    http_client=http_client,
+                ) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                init_result = await session.initialize()
+                tools_result = await session.list_tools()
     except Exception as exc:
         if auth_error_status:
             raise McpAuthError(

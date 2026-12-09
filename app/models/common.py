@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Column
@@ -10,7 +11,7 @@ def check_enum(
     constraint_name: str,
     length: int = 40,
     index: bool = False,
-) -> Column:
+) -> Column[Any]:
     """Creates a SQLAlchemy Column enforcing a StrEnum via a CHECK constraint."""
     return Column(
         sa.Enum(

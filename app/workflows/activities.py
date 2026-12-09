@@ -9,11 +9,17 @@ from temporalio import activity
 
 from app.infrastructure.database import async_session_factory
 from app.infrastructure.providers import ec2 as ec2_provider
-from app.models.circular import CircularStatus, RegulatoryCircular
+from app.models.circular import (
+    CircularRepository,
+    CircularRepositoryStatus,
+    CircularStatus,
+    RegulatoryCircular,
+)
 from app.models.sandbox import SandboxInstance, SandboxStatus
 from app.workflows.contracts import (
     ProvisionSandboxInput,
     ProvisionSandboxResult,
+    RecordCircularPullRequestsInput,
     UpdateCircularStatusInput,
 )
 
@@ -83,6 +89,7 @@ async def provision_sandbox_ec2(
         s3_object_key=payload.s3_object_key,
         temporal_task_queue=payload.sandbox_task_queue,
         instance_type=payload.instance_type,
+        sandbox_api_jwt=payload.sandbox_api_jwt,
     )
     await _update_sandbox_record(
         payload.circular_id,
@@ -168,6 +175,35 @@ async def update_circular_status(payload: UpdateCircularStatusInput) -> None:
                 .values(
                     status=SandboxStatus.FAILED,
                     last_error=payload.error_message[:2000],
+                    updated_at=now,
+                )
+            )
+        await session.commit()
+
+
+@activity.defn(name="record_circular_pull_requests")
+async def record_circular_pull_requests(
+    payload: RecordCircularPullRequestsInput,
+) -> None:
+    """Persists PR metadata opened by circulex-agent-runtime onto CircularRepository."""
+    if not payload.pull_requests:
+        return
+
+    now = datetime.now(UTC)
+    circular_uuid = UUID(payload.circular_id)
+    async with async_session_factory() as session:
+        for pr in payload.pull_requests:
+            await session.execute(
+                sa_update(CircularRepository)
+                .where(
+                    col(CircularRepository.circular_id) == circular_uuid,
+                    col(CircularRepository.repository_id) == UUID(pr.repository_id),
+                )
+                .values(
+                    branch_name=pr.branch_name,
+                    pr_number=pr.pr_number,
+                    pr_url=pr.pr_url,
+                    status=CircularRepositoryStatus.PR_OPEN,
                     updated_at=now,
                 )
             )

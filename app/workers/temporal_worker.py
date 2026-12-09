@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.infrastructure.providers.temporal import get_temporal_client
 from app.workflows.activities import (
     provision_sandbox_ec2,
+    record_circular_pull_requests,
     start_sandbox_ec2,
     stop_sandbox_ec2,
     terminate_sandbox_ec2,
@@ -33,6 +34,7 @@ async def run_worker() -> None:
             start_sandbox_ec2,
             terminate_sandbox_ec2,
             update_circular_status,
+            record_circular_pull_requests,
         ],
     )
     logger.info(

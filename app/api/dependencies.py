@@ -1,4 +1,5 @@
 from typing import Annotated, Any, Dict, Optional
+from uuid import UUID
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -9,7 +10,7 @@ from app.core.errors import (
     Forbidden,
     InvalidAuthenticationToken,
 )
-from app.core.security import verify_clerk_token
+from app.core.security import verify_clerk_token, verify_sandbox_jwt
 
 security = HTTPBearer(auto_error=False)
 
@@ -93,3 +94,20 @@ def require_team_roles(*allowed_roles: TeamRole):
 require_team_admin = require_team_roles(TeamRole.ADMIN)
 require_team_analyst = require_team_roles(TeamRole.ADMIN, TeamRole.ANALYST)
 require_team_reviewer = require_team_roles(TeamRole.ADMIN, TeamRole.REVIEWER)
+
+
+async def get_sandbox_team_id(
+    circular_id: UUID,
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)],
+) -> str:
+    """Verifies a sandbox Bearer JWT against the path circular_id and returns team_id."""
+    if not credentials or not credentials.credentials:
+        raise AuthenticationRequired()
+
+    try:
+        return verify_sandbox_jwt(
+            credentials.credentials,
+            expected_circular_id=str(circular_id),
+        )
+    except ValueError as exc:
+        raise InvalidAuthenticationToken(str(exc)) from exc

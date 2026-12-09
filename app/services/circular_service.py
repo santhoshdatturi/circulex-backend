@@ -16,6 +16,7 @@ from app.core.errors import (
     ConflictError,
     DependencyUnavailable,
     ErrorCode,
+    FileNotFound,
     RepositoryNotFound,
     ValidationFailed,
 )
@@ -23,6 +24,7 @@ from app.infrastructure.providers import temporal as temporal_provider
 from app.models.circular import (
     CircularCreate,
     CircularRepository,
+    CircularRepositoryStatus,
     CircularStatus,
     CircularUpdate,
     RegulatoryCircular,
@@ -191,6 +193,51 @@ async def update_circular(
         await db.flush()
         db.expire(circular, ["repositories"])
 
+    loaded = await _load_circular_with_repositories(db, circular.id, team_id)
+    assert loaded is not None
+    return loaded
+
+
+async def retry_circular(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> RegulatoryCircular:
+    """Restarts Temporal sandbox processing for a failed regulatory circular."""
+    circular = await _load_circular_with_repositories(db, circular_id, team_id)
+    if circular is None:
+        raise CircularNotFound(str(circular_id))
+
+    if circular.status != CircularStatus.FAILED:
+        raise ConflictError(
+            "Only failed circulars can be retried.",
+            context={"circular_id": str(circular_id), "status": str(circular.status)},
+        )
+
+    if circular.file is None:
+        raise FileNotFound(str(circular.file_id))
+
+    s3_object_key = circular.file.object_key
+    target_repo_ids = [link.repository_id for link in circular.repositories]
+    now = datetime.now(UTC)
+    for link in circular.repositories:
+        if link.status in (
+            CircularRepositoryStatus.FAILED,
+            CircularRepositoryStatus.IN_PROGRESS,
+        ):
+            link.status = CircularRepositoryStatus.PENDING
+            link.updated_at = now
+            db.add(link)
+
+    await sandbox_service.start_circular_sandbox(
+        db,
+        circular=circular,
+        s3_object_key=s3_object_key,
+        repository_ids=target_repo_ids,
+    )
+
+    db.expire(circular, ["repositories"])
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)
     assert loaded is not None
     return loaded

@@ -5,6 +5,7 @@ import pytest
 from cryptography.fernet import Fernet
 from httpx import AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -202,7 +203,7 @@ async def test_mcp_servers_rbac_ssrf_encryption_and_live_inspection(
     assert body_fail["tools"] == []
 
     # 6. Check DB enforces CHECK constraints on non-native enum columns
-    with pytest.raises(Exception):
+    with pytest.raises(IntegrityError):
         await db_session.execute(
             text(
                 "INSERT INTO mcp_servers "

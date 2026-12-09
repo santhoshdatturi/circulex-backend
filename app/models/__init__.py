@@ -43,10 +43,12 @@ from app.models.mcp import (
     McpTransport,
 )
 from app.models.sandbox import (
+    SandboxGitHubTokensResponse,
     SandboxInstance,
     SandboxInstanceBase,
     SandboxInstanceRead,
     SandboxStatus,
+    ScopedGitHubTokenItem,
 )
 from app.models.team import Team, TeamBase, TeamRead
 from app.models.user import SessionResponse, User, UserBase, UserRead
@@ -68,11 +70,11 @@ __all__ = [
     "FileDownloadResponse",
     "FileUploadRequest",
     "FileUploadResponse",
+    "GitHubInstallUrlResponse",
     "GitHubInstallation",
     "GitHubInstallationBase",
     "GitHubInstallationCallbackRequest",
     "GitHubInstallationRead",
-    "GitHubInstallUrlResponse",
     "McpAuthConfigInput",
     "McpAuthType",
     "McpServer",
@@ -85,10 +87,12 @@ __all__ = [
     "McpToolInfo",
     "McpTransport",
     "RegulatoryCircular",
+    "SandboxGitHubTokensResponse",
     "SandboxInstance",
     "SandboxInstanceBase",
     "SandboxInstanceRead",
     "SandboxStatus",
+    "ScopedGitHubTokenItem",
     "SessionResponse",
     "StoredFile",
     "StoredFileBase",

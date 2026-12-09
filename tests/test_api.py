@@ -3,6 +3,7 @@ import hmac
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
@@ -332,7 +333,7 @@ async def test_clerk_webhooks_user_and_team_lifecycle(
     delete_many_mock = AsyncMock(return_value=[])
     monkeypatch.setattr(storage_ops, "delete_many", delete_many_mock)
 
-    def _signed_post(payload: dict) -> tuple[bytes, dict[str, str]]:
+    def _signed_post(payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
         raw = json.dumps(payload).encode("utf-8")
         ts = datetime.now(UTC)
         msg_id = "msg_test_123"

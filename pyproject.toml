@@ -45,8 +45,72 @@ dev = [
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
-ignore = ["E501"]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "PIE",
+    "ARG",
+    "ASYNC",
+    "RUF",
+    "C4",
+    "SIM",
+    "RET",
+    "PT",
+    "PLE",
+    "PLC",
+    "DTZ",
+    "LOG",
+    "G",
+    "FURB",
+    "PGH",
+    "ISC",
+]
+ignore = [
+    "E501",  # Line length handled by ruff format
+    "B008",  # FastAPI Depends(...) / Query(...) in function defaults
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ARG001"]  # Pytest fixtures passed for side effects (e.g. mock_s3)
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.rules]
+ambiguous-protocol-member = "error"
+blanket-ignore-comment = "error"
+deprecated = "error"
+disjoint-cast = "error"
+division-by-zero = "error"
+ineffective-final = "error"
+invalid-enum-member-annotation = "error"
+invalid-ignore-comment = "error"
+invalid-named-tuple-override = "error"
+missing-override-decorator = "error"
+missing-type-argument = "error"
+possibly-missing-attribute = "error"
+possibly-missing-implicit-call = "error"
+possibly-missing-import = "error"
+possibly-missing-submodule = "error"
+possibly-unresolved-reference = "error"
+pydantic-discarded-extra-argument = "error"
+redundant-cast = "error"
+redundant-condition = "error"
+renamed-rule-in-ignore-comment = "error"
+single-overload = "error"
+subclass-of-dataclass-with-order = "error"
+suspicious-type-is-narrowing = "error"
+truthiness-test-of-callable = "error"
+truthiness-test-of-iterable = "error"
+undefined-reveal = "error"
+unknown-rule-in-ignore-comment = "error"
+unresolved-global = "error"
+unused-awaitable = "error"
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"
+useless-overload-body = "error"
 
 [tool.ruff.format]
 quote-style = "double"

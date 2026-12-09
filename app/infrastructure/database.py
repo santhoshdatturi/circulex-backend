@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -10,7 +11,7 @@ from sqlmodel import SQLModel
 
 from app.core.config import settings
 
-engine_kwargs: dict = {
+engine_kwargs: dict[str, Any] = {
     "echo": settings.DEBUG and settings.ENV == "development",
     "future": True,
 }

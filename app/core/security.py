@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict, Mapping, Optional
 from urllib.parse import urlsplit
 
+import jwt
 from clerk_backend_api import Clerk
 from clerk_backend_api.security import VerifyTokenOptions, verify_token_async
 from clerk_backend_api.security.types import TokenVerificationError
@@ -366,11 +367,10 @@ def validate_external_http_url(url: str) -> str:
     is_dev_env = settings.ENV in _DEV_ENVS
     is_local_host = hostname in ("localhost", "127.0.0.1", "::1")
 
-    if parsed.scheme == "https":
-        pass
-    elif parsed.scheme == "http" and is_dev_env and is_local_host:
-        pass
-    else:
+    is_allowed_scheme = parsed.scheme == "https" or (
+        parsed.scheme == "http" and is_dev_env and is_local_host
+    )
+    if not is_allowed_scheme:
         raise ValueError("Only HTTPS endpoints are permitted.")
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -387,22 +387,78 @@ def validate_external_http_url(url: str) -> str:
         return normalized
 
     if not allow_localhost and (
-        hostname == "localhost"
-        or hostname.endswith(".local")
-        or hostname.endswith(".internal")
+        hostname == "localhost" or hostname.endswith((".local", ".internal"))
     ):
         raise ValueError("Internal hostnames are not allowed.")
 
     # Resolve hostname when reachable; avoid breaking offline unit tests when ENV=test
     try:
         resolved_ips = _resolve_host_ips(hostname, port)
-    except OSError:
+    except OSError as exc:
         if settings.ENV == "test":
             return normalized
-        raise ValueError("Endpoint hostname could not be resolved.")
+        raise ValueError("Endpoint hostname could not be resolved.") from exc
 
     for ip_str in resolved_ips:
         if _is_disallowed_ip(ip_str, allow_localhost=allow_localhost):
             raise ValueError("Endpoint resolves to a restricted network address.")
 
     return normalized
+
+
+def _get_sandbox_jwt_secret() -> str:
+    secret = settings.SANDBOX_JWT_SECRET.strip()
+    if secret:
+        return secret
+    if settings.ENV in _DEV_ENVS:
+        return "circulex-dev-sandbox-jwt-secret"
+    raise RuntimeError("SANDBOX_JWT_SECRET is not configured.")
+
+
+def create_sandbox_jwt(
+    circular_id: str,
+    team_id: str,
+    *,
+    ttl_seconds: int = 16 * 86400,
+) -> str:
+    """Signs an HS256 JWT authorizing an EC2 sandbox to request scoped GitHub tokens."""
+    now = int(time.time())
+    payload = {
+        "sub": circular_id,
+        "team_id": team_id,
+        "iss": "circulex-backend",
+        "aud": "circulex-sandbox",
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    return jwt.encode(payload, _get_sandbox_jwt_secret(), algorithm="HS256")
+
+
+def verify_sandbox_jwt(token: str, *, expected_circular_id: str) -> str:
+    """
+    Verifies an EC2 sandbox JWT and returns its bound team_id.
+    Raises ValueError if invalid, expired, or issued for another circular.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            _get_sandbox_jwt_secret(),
+            algorithms=["HS256"],
+            audience="circulex-sandbox",
+            issuer="circulex-backend",
+            options={"require": ["sub", "team_id", "exp", "iat"]},
+        )
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"Invalid sandbox token: {exc}") from exc
+
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or sub != expected_circular_id:
+        raise ValueError("Sandbox token circular mismatch.")
+
+    raw_team_id = claims.get("team_id")
+    if not isinstance(raw_team_id, str):
+        raise ValueError("Sandbox token missing team_id.")
+    team_id = raw_team_id.strip()
+    if not team_id:
+        raise ValueError("Sandbox token missing team_id.")
+    return team_id

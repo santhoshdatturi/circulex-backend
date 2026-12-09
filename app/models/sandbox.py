@@ -65,3 +65,15 @@ class SandboxInstanceRead(SandboxInstanceBase):
     terminated_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class ScopedGitHubTokenItem(SQLModel):
+    github_installation_id: int
+    token: str
+    expires_at: str
+    repositories: list[str]
+
+
+class SandboxGitHubTokensResponse(SQLModel):
+    circular_id: UUID
+    tokens: list[ScopedGitHubTokenItem]

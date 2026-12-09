@@ -1,0 +1,33 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import get_sandbox_team_id
+from app.infrastructure.database import get_db_session
+from app.models.sandbox import SandboxGitHubTokensResponse
+from app.services import sandbox_service
+
+router = APIRouter(
+    prefix="/internal/sandboxes",
+    tags=["Internal Sandboxes"],
+)
+
+
+@router.post("/{circular_id}/github-token", response_model=SandboxGitHubTokensResponse)
+async def mint_sandbox_github_tokens(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_sandbox_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxGitHubTokensResponse:
+    """
+    Issues on-demand, 1-hour, repository-scoped GitHub App installation tokens
+    for an active EC2 sandbox authenticated via its SANDBOX_API_JWT.
+    """
+    tokens = await sandbox_service.mint_github_tokens_for_sandbox(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    return SandboxGitHubTokensResponse(circular_id=circular_id, tokens=tokens)
