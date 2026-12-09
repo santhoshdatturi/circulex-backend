@@ -21,6 +21,7 @@ dependencies = [
     "pyjwt[crypto]>=2.15.1",
     "sqlmodel>=0.0.50",
     "svix>=2.11.1",
+    "temporalio>=1.37.0",
 ]
 
 [build-system]

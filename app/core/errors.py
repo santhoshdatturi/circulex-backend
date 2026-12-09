@@ -25,6 +25,8 @@ class ErrorCode(StrEnum):
     MCP_ENCRYPTION_UNAVAILABLE = "mcp_encryption_unavailable"
     MCP_AUTH_FAILED = "mcp_auth_failed"
     MCP_CONNECTION_FAILED = "mcp_connection_failed"
+    SANDBOX_NOT_FOUND = "sandbox_not_found"
+    WORKFLOW_UNAVAILABLE = "workflow_unavailable"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
     STORAGE_UNAVAILABLE = "storage_unavailable"
@@ -209,4 +211,13 @@ class McpServerNotFound(NotFoundError):
             "MCP server not found.",
             code=ErrorCode.MCP_SERVER_NOT_FOUND,
             context={"server_id": server_id},
+        )
+
+
+class SandboxNotFound(NotFoundError):
+    def __init__(self, circular_id: str) -> None:
+        super().__init__(
+            "Sandbox instance not found for circular.",
+            code=ErrorCode.SANDBOX_NOT_FOUND,
+            context={"circular_id": circular_id},
         )

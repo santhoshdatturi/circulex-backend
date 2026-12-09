@@ -20,6 +20,12 @@ from app.core.errors import (
 )
 from app.core.security import create_github_install_state, verify_github_install_state
 from app.infrastructure.providers import github as github_provider
+from app.infrastructure.providers import temporal as temporal_provider
+from app.models.circular import (
+    CircularRepository,
+    CircularRepositoryStatus,
+    RegulatoryCircular,
+)
 from app.models.github import (
     ConnectedRepository,
     ConnectedRepositoryUpdate,
@@ -27,6 +33,7 @@ from app.models.github import (
     GitHubInstallationCallbackRequest,
 )
 from app.services import auth_service
+from app.workflows.contracts import PrClosedSignal, PrReviewFeedbackSignal
 
 
 def build_install_url(team_id: str, user_id: str) -> str:
@@ -383,4 +390,89 @@ async def handle_github_webhook(
                 db.add(installation)
                 await db.flush()
 
+    elif event_name in ("pull_request", "pull_request_review"):
+        await _handle_pull_request_webhook(db, event_name=event_name, event=event)
+
     return f"{event_name}:{action}" if action else event_name
+
+
+async def _handle_pull_request_webhook(
+    db: AsyncSession,
+    *,
+    event_name: str,
+    event: dict[str, Any],
+) -> None:
+    """Routes GitHub PR merge/close and review feedback webhooks to Temporal."""
+    action = str(event.get("action") or "")
+    repo_data = event.get("repository")
+    pr_data = event.get("pull_request")
+    if not isinstance(repo_data, dict) or not isinstance(pr_data, dict):
+        return
+
+    github_repo_id = repo_data.get("id")
+    repo_full_name = str(repo_data.get("full_name") or "")
+    pr_number = pr_data.get("number")
+    if github_repo_id is None or pr_number is None:
+        return
+
+    link_row = (
+        await db.execute(
+            select(CircularRepository, RegulatoryCircular)
+            .join(
+                ConnectedRepository,
+                col(CircularRepository.repository_id) == col(ConnectedRepository.id),
+            )
+            .join(
+                RegulatoryCircular,
+                col(CircularRepository.circular_id) == col(RegulatoryCircular.id),
+            )
+            .where(
+                col(ConnectedRepository.github_repo_id) == int(github_repo_id),
+                col(CircularRepository.pr_number) == int(pr_number),
+            )
+        )
+    ).first()
+    if link_row is None:
+        return
+
+    link, circular = link_row
+    workflow_id = circular.temporal_workflow_id
+
+    if event_name == "pull_request" and action == "closed":
+        merged = bool(pr_data.get("merged", False))
+        link.status = (
+            CircularRepositoryStatus.MERGED
+            if merged
+            else CircularRepositoryStatus.FAILED
+        )
+        link.updated_at = datetime.now(UTC)
+        db.add(link)
+        await db.flush()
+        if workflow_id:
+            await temporal_provider.signal_pr_closed(
+                workflow_id,
+                PrClosedSignal(
+                    repository_full_name=repo_full_name,
+                    pr_number=int(pr_number),
+                    merged=merged,
+                ),
+            )
+
+    elif event_name == "pull_request_review" and action == "submitted":
+        review = event.get("review")
+        if not isinstance(review, dict):
+            return
+        state = str(review.get("state") or "").lower()
+        body = str(review.get("body") or "").strip()
+        reviewer = str((review.get("user") or {}).get("login") or "reviewer")
+        if workflow_id and state in ("changes_requested", "commented") and body:
+            await temporal_provider.signal_pr_review_feedback(
+                workflow_id,
+                PrReviewFeedbackSignal(
+                    repository_full_name=repo_full_name,
+                    pr_number=int(pr_number),
+                    reviewer=reviewer,
+                    state=state,
+                    body=body,
+                ),
+            )

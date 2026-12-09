@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None
     AWS_REGION: str = "ap-south-1"
-    AWS_S3_BUCKET_NAME: str = "circulex-storage"
+    AWS_S3_BUCKET_NAME: str = "circulex"
     AWS_S3_ENDPOINT_URL: Optional[str] = None
     CLEANUP_WEBHOOK_SECRET: str = ""
     STALE_FILE_MAX_AGE_MINUTES: int = 60
@@ -54,6 +54,41 @@ class Settings(BaseSettings):
     GITHUB_APP_PRIVATE_KEY_PATH: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
     GITHUB_STATE_SECRET: str = ""
+
+    # EC2 Sandbox Provisioning (used by Control-Plane Worker via AWS EC2 API)
+    # Preferred: provide a pre-configured AWS Launch Template ID (holds AMI, Subnet, SG, IAM Profile).
+    EC2_LAUNCH_TEMPLATE_ID: str = ""
+    # Fallback / override settings when EC2_LAUNCH_TEMPLATE_ID is not set:
+    EC2_SANDBOX_AMI_ID: str = (
+        ""  # Golden AMI ID built from infra/packer/sandbox.pkr.hcl
+    )
+    EC2_SANDBOX_INSTANCE_TYPE: str = "t3.medium"  # Default EC2 size per sandbox
+    EC2_SANDBOX_SUBNET_ID: str = ""  # Private subnet ID for isolated sandboxes
+    EC2_SANDBOX_SECURITY_GROUP_IDS: List[str] = []  # Security groups (0 inbound rules)
+    EC2_SANDBOX_INSTANCE_PROFILE_ARN: str = (
+        ""  # IAM Role ARN for S3/Secrets access inside EC2
+    )
+    # Bootstrap & Lifecycle behavior:
+    # Optional Git URL for circulex-agent-runtime so UserData pulls latest agent code on boot
+    EC2_AGENT_RUNTIME_REPO_URL: str = ""
+    # If true, stops EC2 while waiting for GitHub PR review (saves compute cost, adds ~30-60s resume)
+    EC2_SANDBOX_STOP_ON_PR_WAIT: bool = True
+
+    # Temporal Durable Execution (Orchestration between Backend, Control-Plane Worker & EC2 Sandbox)
+    TEMPORAL_ADDRESS: str = (
+        "localhost:7233"  # Temporal Server or Temporal Cloud gRPC endpoint
+    )
+    TEMPORAL_NAMESPACE: str = "default"  # Temporal namespace
+    TEMPORAL_API_KEY: str = ""  # Temporal Cloud API key (leave empty for local dev)
+    TEMPORAL_TLS_ENABLED: bool = (
+        False  # Automatically enabled if TEMPORAL_API_KEY is set
+    )
+    TEMPORAL_CONTROL_PLANE_TASK_QUEUE: str = (
+        "circulex-control-plane"  # Queue for backend EC2 lifecycle worker
+    )
+    TEMPORAL_SANDBOX_BOOT_TIMEOUT_SECONDS: int = (
+        300  # Max seconds to wait for EC2 boot + worker poll
+    )
 
     def resolve_github_private_key_path(self) -> Path | None:
         raw_path = self.GITHUB_APP_PRIVATE_KEY_PATH.strip()

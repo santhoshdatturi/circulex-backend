@@ -11,7 +11,7 @@ from app.api.dependencies import (
     get_current_user_id,
     require_team_analyst,
 )
-from app.core.errors import CircularNotFound
+from app.core.errors import CircularNotFound, SandboxNotFound
 from app.infrastructure.database import get_db_session
 from app.models.circular import (
     CircularCreate,
@@ -20,6 +20,7 @@ from app.models.circular import (
     CircularUpdate,
     RegulatoryCircular,
 )
+from app.models.sandbox import SandboxInstance, SandboxInstanceRead
 from app.services import circular_service
 
 router = APIRouter(
@@ -123,3 +124,23 @@ async def delete_circular(
         circular_id=circular_id,
         team_id=team_id,
     )
+
+
+@router.get("/{circular_id}/sandbox", response_model=SandboxInstanceRead)
+async def get_circular_sandbox(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_current_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxInstanceRead:
+    """Returns read-only EC2 sandbox status and metadata for a regulatory circular."""
+    sandbox = (
+        await db.execute(
+            select(SandboxInstance).where(
+                col(SandboxInstance.circular_id) == circular_id,
+                col(SandboxInstance.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if sandbox is None:
+        raise SandboxNotFound(str(circular_id))
+    return SandboxInstanceRead.model_validate(sandbox)

@@ -42,6 +42,12 @@ from app.models.mcp import (
     McpToolInfo,
     McpTransport,
 )
+from app.models.sandbox import (
+    SandboxInstance,
+    SandboxInstanceBase,
+    SandboxInstanceRead,
+    SandboxStatus,
+)
 from app.models.team import Team, TeamBase, TeamRead
 from app.models.user import SessionResponse, User, UserBase, UserRead
 
@@ -79,6 +85,10 @@ __all__ = [
     "McpToolInfo",
     "McpTransport",
     "RegulatoryCircular",
+    "SandboxInstance",
+    "SandboxInstanceBase",
+    "SandboxInstanceRead",
+    "SandboxStatus",
     "SessionResponse",
     "StoredFile",
     "StoredFileBase",

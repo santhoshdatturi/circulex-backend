@@ -1,0 +1,46 @@
+import asyncio
+import logging
+
+from temporalio.worker import Worker
+
+from app.core.config import settings
+from app.infrastructure.providers.temporal import get_temporal_client
+from app.workflows.activities import (
+    provision_sandbox_ec2,
+    start_sandbox_ec2,
+    stop_sandbox_ec2,
+    terminate_sandbox_ec2,
+    update_circular_status,
+    wait_for_ec2_running,
+)
+from app.workflows.circular_workflow import CircularImplementationWorkflow
+
+logger = logging.getLogger(__name__)
+
+
+async def run_worker() -> None:
+    """Starts the Temporal control-plane worker for EC2 lifecycle orchestration."""
+    logging.basicConfig(level=logging.INFO)
+    client = await get_temporal_client()
+    worker = Worker(
+        client,
+        task_queue=settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
+        workflows=[CircularImplementationWorkflow],
+        activities=[
+            provision_sandbox_ec2,
+            wait_for_ec2_running,
+            stop_sandbox_ec2,
+            start_sandbox_ec2,
+            terminate_sandbox_ec2,
+            update_circular_status,
+        ],
+    )
+    logger.info(
+        "Starting Temporal control-plane worker on task_queue=%s",
+        settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
+    )
+    await worker.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_worker())

@@ -1,29 +1,44 @@
+import logging
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
+from temporalio.service import RPCError, RPCStatusCode
 
 from app.core.errors import (
     CircularNotFound,
     ConflictError,
+    DependencyUnavailable,
     ErrorCode,
     RepositoryNotFound,
     ValidationFailed,
 )
+from app.infrastructure.providers import temporal as temporal_provider
 from app.models.circular import (
     CircularCreate,
     CircularRepository,
+    CircularStatus,
     CircularUpdate,
     RegulatoryCircular,
 )
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
-from app.services import storage_service
+from app.models.sandbox import SandboxInstance
+from app.services import sandbox_service, storage_service
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_CIRCULAR_STATUSES = (
+    CircularStatus.QUEUED,
+    CircularStatus.PROCESSING,
+    CircularStatus.PR_OPEN,
+)
 
 
 async def _validate_team_repositories(
@@ -84,15 +99,16 @@ async def create_circular(
             col(StoredFile.is_active).is_(False),
         )
         .values(is_active=True)
-        .returning(col(StoredFile.id))
+        .returning(col(StoredFile.id), col(StoredFile.object_key))
     )
-    activated = (await db.execute(activate_stmt)).scalar_one_or_none()
-    if activated is None:
+    activated_row = (await db.execute(activate_stmt)).first()
+    if activated_row is None:
         raise ValidationFailed(
             "Uploaded file not found for this team or already linked.",
             code=ErrorCode.INVALID_FILE_STATE,
             context={"file_id": str(payload.file_id)},
         )
+    s3_object_key = str(activated_row[1])
 
     target_repo_ids = await _validate_team_repositories(
         db, payload.repository_ids, team_id
@@ -122,6 +138,13 @@ async def create_circular(
         )
     if target_repo_ids:
         await db.flush()
+
+    await sandbox_service.start_circular_sandbox(
+        db,
+        circular=circular,
+        s3_object_key=s3_object_key,
+        repository_ids=target_repo_ids,
+    )
 
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)
     assert loaded is not None
@@ -189,6 +212,34 @@ async def delete_circular(
     ).scalar_one_or_none()
     if circular is None:
         raise CircularNotFound(str(circular_id))
+
+    if circular.temporal_workflow_id and circular.status in _ACTIVE_CIRCULAR_STATUSES:
+        try:
+            await temporal_provider.signal_terminate_sandbox(
+                circular.temporal_workflow_id
+            )
+        except Exception as exc:
+            if isinstance(exc, RPCError) and exc.status == RPCStatusCode.NOT_FOUND:
+                logger.info(
+                    "Temporal workflow %s already completed before circular deletion",
+                    circular.temporal_workflow_id,
+                )
+            else:
+                logger.exception(
+                    "Failed to signal termination for workflow %s",
+                    circular.temporal_workflow_id,
+                )
+                raise DependencyUnavailable(
+                    "Workflow orchestration service is temporarily unavailable.",
+                    code=ErrorCode.WORKFLOW_UNAVAILABLE,
+                ) from exc
+
+    await db.execute(
+        sa_delete(SandboxInstance).where(
+            col(SandboxInstance.circular_id) == circular_id,
+            col(SandboxInstance.team_id) == team_id,
+        )
+    )
 
     file_id = circular.file_id
     await db.delete(circular)

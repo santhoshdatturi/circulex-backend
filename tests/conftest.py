@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -11,6 +11,7 @@ from sqlmodel.pool import StaticPool
 import app.models  # noqa: F401
 from app.infrastructure.database import get_db_session
 from app.infrastructure.providers import github as github_provider
+from app.infrastructure.providers import temporal as temporal_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.main import app as fastapi_app
 
@@ -146,6 +147,20 @@ def mock_github(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
         "delete_installation": delete_inst,
         "exchange_oauth_code_and_list_installation_ids": exchange_oauth_inst,
     }
+
+
+@pytest.fixture(autouse=True)
+def mock_temporal(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    fake_handle = MagicMock()
+    fake_handle.signal = AsyncMock(return_value=None)
+
+    fake_client = MagicMock()
+    fake_client.start_workflow = AsyncMock(return_value=None)
+    fake_client.get_workflow_handle = MagicMock(return_value=fake_handle)
+
+    get_client_mock = AsyncMock(return_value=fake_client)
+    monkeypatch.setattr(temporal_provider, "get_temporal_client", get_client_mock)
+    return get_client_mock
 
 
 @pytest.fixture

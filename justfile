@@ -13,6 +13,10 @@ default:
 dev flag="":
     {{ if flag == "--all" { "uv run fastapi dev --host 0.0.0.0" } else { "uv run fastapi dev" } }}
 
+# Run Temporal control-plane worker for EC2 sandbox lifecycle
+temporal-worker:
+    uv run python -m app.workers.temporal_worker
+
 # Run tests locally via pytest
 test:
     uv run pytest

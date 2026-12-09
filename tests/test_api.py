@@ -247,7 +247,7 @@ async def test_github_multi_repo_and_circular_workflow(
     assert circular_resp.status_code == 201
     circular_data = circular_resp.json()
     circular_id = circular_data["id"]
-    assert circular_data["status"] == "uploaded"
+    assert circular_data["status"] == "queued"
     assert circular_data["file"]["filename"] == "RBI-KYC-Master-Direction-2026.pdf"
     assert len(circular_data["repositories"]) == 2
     assert {r["repository_id"] for r in circular_data["repositories"]} == {

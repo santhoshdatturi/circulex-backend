@@ -7,6 +7,8 @@ import sqlalchemy as sa
 from sqlalchemy import Column, UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
+from app.models.common import check_enum
+
 if TYPE_CHECKING:
     from app.models.team import Team
 
@@ -26,22 +28,6 @@ class McpServerStatus(StrEnum):
     UNTESTED = "untested"
     CONNECTED = "connected"
     FAILED = "failed"
-
-
-def _check_enum(
-    enum_cls: type[StrEnum], *, constraint_name: str, length: int = 40
-) -> Column:
-    return Column(
-        sa.Enum(
-            enum_cls,
-            native_enum=False,
-            create_constraint=True,
-            values_callable=lambda cls: [member.value for member in cls],
-            name=constraint_name,
-            length=length,
-        ),
-        nullable=False,
-    )
 
 
 class McpServerBase(SQLModel):
@@ -66,11 +52,11 @@ class McpServer(McpServerBase, table=True):
 
     transport: McpTransport = Field(
         default=McpTransport.STREAMABLE_HTTP,
-        sa_column=_check_enum(McpTransport, constraint_name="ck_mcp_servers_transport"),
+        sa_column=check_enum(McpTransport, constraint_name="ck_mcp_servers_transport"),
     )
     auth_type: McpAuthType = Field(
         default=McpAuthType.NONE,
-        sa_column=_check_enum(McpAuthType, constraint_name="ck_mcp_servers_auth_type"),
+        sa_column=check_enum(McpAuthType, constraint_name="ck_mcp_servers_auth_type"),
     )
     is_active: bool = Field(default=True, index=True, nullable=False)
 
@@ -83,7 +69,7 @@ class McpServer(McpServerBase, table=True):
 
     status: McpServerStatus = Field(
         default=McpServerStatus.UNTESTED,
-        sa_column=_check_enum(McpServerStatus, constraint_name="ck_mcp_servers_status"),
+        sa_column=check_enum(McpServerStatus, constraint_name="ck_mcp_servers_status"),
     )
     last_error_code: Optional[str] = Field(default=None, max_length=80, nullable=True)
     last_tested_at: Optional[datetime] = Field(default=None, nullable=True)
