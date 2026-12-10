@@ -87,6 +87,13 @@ class Settings(BaseSettings):
     # HMAC-SHA256 secret used to sign/verify internal API JWTs issued to EC2 sandboxes
     SANDBOX_JWT_SECRET: str = ""
 
+    # AI Gateway & deterministic model IDs injected into EC2 sandbox.env
+    # (AI_GATEWAY_API_KEY itself is read by the runtime from AWS SSM /circulex/sandbox/ai-gateway-api-key)
+    AI_GATEWAY_URL: str = ""
+    MODEL_REASONING: str = ""
+    MODEL_EXTRACTION: str = ""
+    MODEL_CODING: str = ""
+
     # Temporal Durable Execution (Orchestration between Backend, Control-Plane Worker & EC2 Sandbox)
     TEMPORAL_ADDRESS: str = (
         "localhost:7233"  # Temporal Server or Temporal Cloud gRPC endpoint

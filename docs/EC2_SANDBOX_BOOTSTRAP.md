@@ -61,6 +61,12 @@ Writes shell-quoted environment variables read by the `systemd` unit:
 | `TEMPORAL_ADDRESS` | `settings.TEMPORAL_ADDRESS` | Reachable Temporal gRPC endpoint (must **not** be `localhost:7233` for remote EC2) |
 | `TEMPORAL_NAMESPACE` | `settings.TEMPORAL_NAMESPACE` | Temporal namespace |
 | `TEMPORAL_TASK_QUEUE` | `sandbox-<circular_id>` | Per-circular Temporal activity queue polled by this sandbox |
+| `AI_GATEWAY_URL` | `settings.AI_GATEWAY_URL` | OpenAI-compatible AI Gateway base URL |
+| `MODEL_REASONING` | `settings.MODEL_REASONING` | Deterministic model ID for `reasoning` tier (`PolicyMapper`, `Supervisor`) |
+| `MODEL_EXTRACTION` | `settings.MODEL_EXTRACTION` | Deterministic model ID for `extraction` tier (`CircularInterpreter`) |
+| `MODEL_CODING` | `settings.MODEL_CODING` | Deterministic model ID for `coding` tier (`Goose`) |
+
+*(Note: `AI_GATEWAY_API_KEY` is never written to `sandbox.env` or EC2 UserData; `circulex-agent-runtime` reads it from AWS SSM `/circulex/sandbox/ai-gateway-api-key` via `CirculexSandboxRole`.)*
 
 ### Step 3: Fetch/update `circulex-agent-runtime` (when `EC2_AGENT_RUNTIME_REPO_URL` is set)
 ```bash
