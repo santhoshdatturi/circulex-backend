@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from sqlmodel import Field, SQLModel
 
 from app.models.common import check_enum
+from app.models.mcp import McpTransport
 
 
 class SandboxStatus(StrEnum):
@@ -77,3 +78,16 @@ class ScopedGitHubTokenItem(SQLModel):
 class SandboxGitHubTokensResponse(SQLModel):
     circular_id: UUID
     tokens: list[ScopedGitHubTokenItem]
+
+
+class SandboxMcpServerItem(SQLModel):
+    id: UUID
+    name: str
+    url: str
+    transport: McpTransport
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
+class SandboxMcpServersResponse(SQLModel):
+    circular_id: UUID
+    servers: list[SandboxMcpServerItem]

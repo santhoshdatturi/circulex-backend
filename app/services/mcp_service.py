@@ -101,6 +101,16 @@ def _decrypt_or_raise(ciphertext: str | None) -> dict[str, Any]:
         ) from exc
 
 
+async def resolve_server_auth_headers(server: McpServer) -> dict[str, str]:
+    """Decrypts stored credentials and resolves outbound HTTP auth headers for an MCP server."""
+    secrets = _decrypt_or_raise(server.encrypted_auth_config)
+    return await mcp_provider.build_mcp_auth_headers(
+        server.auth_type,
+        server.auth_metadata,
+        secrets,
+    )
+
+
 def _build_auth_storage(
     auth_type: McpAuthType,
     auth_config: McpAuthConfigInput | None,
@@ -317,18 +327,12 @@ async def test_mcp_server(
 ) -> McpServerTestResponse:
     """Tests live MCP handshake and dynamic tool discovery, persisting server health."""
     server = await get_team_mcp_server(db, server_id=server_id, team_id=team_id)
-    secrets = _decrypt_or_raise(server.encrypted_auth_config)
-
     now = datetime.now(UTC)
     server.last_tested_at = now
     server.updated_at = now
 
     try:
-        headers = await mcp_provider.build_mcp_auth_headers(
-            server.auth_type,
-            server.auth_metadata,
-            secrets,
-        )
+        headers = await resolve_server_auth_headers(server)
         inspection = await mcp_provider.inspect_mcp_server(
             url=server.url,
             transport=server.transport,

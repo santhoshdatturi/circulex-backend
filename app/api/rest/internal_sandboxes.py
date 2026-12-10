@@ -6,7 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_sandbox_team_id
 from app.infrastructure.database import get_db_session
-from app.models.sandbox import SandboxGitHubTokensResponse
+from app.models.sandbox import (
+    SandboxGitHubTokensResponse,
+    SandboxMcpServersResponse,
+)
 from app.services import sandbox_service
 
 router = APIRouter(
@@ -31,3 +34,21 @@ async def mint_sandbox_github_tokens(
         team_id=team_id,
     )
     return SandboxGitHubTokensResponse(circular_id=circular_id, tokens=tokens)
+
+
+@router.post("/{circular_id}/mcp-servers", response_model=SandboxMcpServersResponse)
+async def get_sandbox_mcp_servers(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_sandbox_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxMcpServersResponse:
+    """
+    Returns active MCP server endpoints and resolved outbound auth headers
+    for an active EC2 sandbox authenticated via its SANDBOX_API_JWT.
+    """
+    servers = await sandbox_service.get_mcp_servers_for_sandbox(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    return SandboxMcpServersResponse(circular_id=circular_id, servers=servers)

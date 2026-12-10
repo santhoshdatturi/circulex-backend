@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 from botocore.exceptions import ClientError
+from cryptography.fernet import Fernet
 from httpx import AsyncClient
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,11 +17,14 @@ from app.core.config import settings
 from app.core.security import (
     create_github_install_state,
     create_sandbox_jwt,
+    encrypt_mcp_secret_payload,
     verify_sandbox_jwt,
 )
 from app.infrastructure.providers import ec2 as ec2_provider
 from app.infrastructure.providers import github as github_provider
+from app.infrastructure.providers import mcp as mcp_provider
 from app.infrastructure.providers import temporal as temporal_provider
+from app.infrastructure.providers.mcp import McpConnectionError
 from app.models.circular import (
     CircularRepository,
     CircularRepositoryStatus,
@@ -29,6 +33,7 @@ from app.models.circular import (
 )
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
+from app.models.mcp import McpAuthType, McpServer, McpTransport
 from app.models.sandbox import SandboxInstance, SandboxStatus
 from app.workflows import activities as wf_activities
 from app.workflows.activities import record_circular_pull_requests
@@ -589,3 +594,129 @@ async def test_retry_failed_circular_restarts_workflow_and_resets_sandbox(
     ).scalar_one()
     assert sandbox.status == SandboxStatus.PROVISIONING
     assert sandbox.last_error is None
+
+
+async def test_sandbox_mcp_servers_endpoint_returns_active_team_servers(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_s3: dict[str, AsyncMock],
+    mock_github: dict[str, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setattr(settings, "MCP_ENCRYPTION_KEYS", test_key)
+    monkeypatch.setattr(
+        "app.core.security._resolve_host_ips",
+        lambda _host, _port: ["93.184.216.34"],
+    )
+    _, _, circular_data = await _setup_repo_and_create_circular(
+        client,
+        user_id="user-admin",
+        team_id="team-1",
+        title="MCP Sandbox Test",
+    )
+    circular_id = str(circular_data["id"])
+
+    other_team_resp = await client.post(
+        "/v1/mcp-servers",
+        headers={"Authorization": "Bearer mock-token-other-admin|team-2|org:admin"},
+        json={
+            "name": "other-team-server",
+            "url": "https://mcp.other.example.com/core",
+            "auth_type": "none",
+            "is_active": True,
+        },
+    )
+    assert other_team_resp.status_code == 201
+
+    monkeypatch.setattr(
+        mcp_provider,
+        "_fetch_oauth_client_credentials_token",
+        AsyncMock(side_effect=McpConnectionError("oauth down")),
+    )
+
+    db_session.add_all(
+        [
+            McpServer(
+                team_id="team-1",
+                created_by_id="user-admin",
+                name="core-banking",
+                url="https://mcp.bank.example.com/core",
+                transport=McpTransport.STREAMABLE_HTTP,
+                auth_type=McpAuthType.BEARER,
+                is_active=True,
+                encrypted_auth_config=encrypt_mcp_secret_payload(
+                    {"token": "bank-bearer-secret"}
+                ),
+            ),
+            McpServer(
+                team_id="team-1",
+                created_by_id="user-admin",
+                name="failing-oauth",
+                url="https://mcp.bank.example.com/oauth",
+                transport=McpTransport.STREAMABLE_HTTP,
+                auth_type=McpAuthType.OAUTH_CLIENT_CREDENTIALS,
+                is_active=True,
+                auth_metadata={
+                    "token_url": "https://auth.bank.example.com/token",
+                    "client_id": "cid",
+                },
+                encrypted_auth_config=encrypt_mcp_secret_payload(
+                    {"client_secret": "oauth-secret"}
+                ),
+            ),
+            McpServer(
+                team_id="team-1",
+                created_by_id="user-admin",
+                name="maker-checker",
+                url="https://mcp.bank.example.com/mc",
+                transport=McpTransport.STREAMABLE_HTTP,
+                auth_type=McpAuthType.API_KEY,
+                is_active=True,
+                auth_metadata={"header_name": "X-Bank-Key"},
+                encrypted_auth_config=encrypt_mcp_secret_payload(
+                    {"api_key": "mc-api-key-123"}
+                ),
+            ),
+            McpServer(
+                team_id="team-1",
+                created_by_id="user-admin",
+                name="disabled-server",
+                url="https://mcp.bank.example.com/disabled",
+                transport=McpTransport.STREAMABLE_HTTP,
+                auth_type=McpAuthType.NONE,
+                is_active=False,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    sandbox_jwt = create_sandbox_jwt(circular_id, "team-1", ttl_seconds=3600)
+    resp = await client.post(
+        f"/v1/internal/sandboxes/{circular_id}/mcp-servers",
+        headers={"Authorization": f"Bearer {sandbox_jwt}"},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["circular_id"] == circular_id
+    assert [s["name"] for s in payload["servers"]] == [
+        "core-banking",
+        "maker-checker",
+    ]
+    assert payload["servers"][0]["headers"] == {
+        "Authorization": "Bearer bank-bearer-secret"
+    }
+    assert payload["servers"][1]["headers"] == {"X-Bank-Key": "mc-api-key-123"}
+
+    # Terminated sandbox is rejected with 403
+    await db_session.execute(
+        sa_update(SandboxInstance)
+        .where(col(SandboxInstance.circular_id) == UUID(circular_id))
+        .values(status=SandboxStatus.TERMINATED)
+    )
+    await db_session.commit()
+    term_resp = await client.post(
+        f"/v1/internal/sandboxes/{circular_id}/mcp-servers",
+        headers={"Authorization": f"Bearer {sandbox_jwt}"},
+    )
+    assert term_resp.status_code == 403

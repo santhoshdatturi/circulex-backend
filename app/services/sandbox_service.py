@@ -17,9 +17,17 @@ from app.core.errors import (
 from app.core.security import create_sandbox_jwt
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.providers import temporal as temporal_provider
+from app.infrastructure.providers.mcp import McpAuthError, McpConnectionError
 from app.models.circular import CircularRepository, CircularStatus, RegulatoryCircular
 from app.models.github import ConnectedRepository, GitHubInstallation
-from app.models.sandbox import SandboxInstance, SandboxStatus, ScopedGitHubTokenItem
+from app.models.mcp import McpServer
+from app.models.sandbox import (
+    SandboxInstance,
+    SandboxMcpServerItem,
+    SandboxStatus,
+    ScopedGitHubTokenItem,
+)
+from app.services import mcp_service
 from app.workflows.contracts import CircularWorkflowInput, TargetRepositorySpec
 
 logger = logging.getLogger(__name__)
@@ -152,6 +160,20 @@ async def start_circular_sandbox(
     return sandbox
 
 
+async def _require_active_sandbox(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> SandboxInstance:
+    sandbox = await get_sandbox_by_circular(
+        db, circular_id=circular_id, team_id=team_id
+    )
+    if sandbox.status in _INACTIVE_SANDBOX_STATUSES:
+        raise Forbidden("Sandbox is no longer active.")
+    return sandbox
+
+
 async def mint_github_tokens_for_sandbox(
     db: AsyncSession,
     *,
@@ -162,11 +184,7 @@ async def mint_github_tokens_for_sandbox(
     Mints short-lived (1-hour), repository-scoped GitHub installation tokens
     for an active sandbox's target repositories.
     """
-    sandbox = await get_sandbox_by_circular(
-        db, circular_id=circular_id, team_id=team_id
-    )
-    if sandbox.status in _INACTIVE_SANDBOX_STATUSES:
-        raise Forbidden("Sandbox is no longer active.")
+    await _require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
 
     rows = (
         await db.execute(
@@ -215,6 +233,64 @@ async def mint_github_tokens_for_sandbox(
             installations, minted_tokens, strict=True
         )
     ]
+
+
+async def get_mcp_servers_for_sandbox(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> list[SandboxMcpServerItem]:
+    """
+    Loads all active MCP servers for the sandbox's team and resolves their
+    outbound authentication headers on demand.
+    """
+    await _require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
+
+    servers = (
+        (
+            await db.execute(
+                select(McpServer)
+                .where(
+                    col(McpServer.team_id) == team_id,
+                    col(McpServer.is_active).is_(True),
+                )
+                .order_by(col(McpServer.name).asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not servers:
+        return []
+
+    results = await asyncio.gather(
+        *(mcp_service.resolve_server_auth_headers(server) for server in servers),
+        return_exceptions=True,
+    )
+    items: list[SandboxMcpServerItem] = []
+    for server, result in zip(servers, results, strict=True):
+        if isinstance(result, (McpAuthError, McpConnectionError, ValueError)):
+            logger.warning(
+                "Skipping MCP server id=%s name=%s for circular_id=%s due to %s",
+                server.id,
+                server.name,
+                circular_id,
+                type(result).__name__,
+            )
+            continue
+        if isinstance(result, BaseException):
+            raise result
+        items.append(
+            SandboxMcpServerItem(
+                id=server.id,
+                name=server.name,
+                url=server.url,
+                transport=server.transport,
+                headers=result,
+            )
+        )
+    return items
 
 
 async def get_sandbox_by_circular(
