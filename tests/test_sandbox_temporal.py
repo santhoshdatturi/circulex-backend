@@ -123,6 +123,8 @@ async def test_build_sandbox_user_data_contains_runtime_env(
     assert "SANDBOX_API_JWT=" in decoded
     assert "AI_GATEWAY_API_KEY=test-ai-gateway-key" in decoded
     assert "TEMPORAL_TASK_QUEUE=sandbox-circ-123" in decoded
+    assert "TEMPORAL_API_KEY=" in decoded
+    assert "TEMPORAL_TLS_ENABLED=" in decoded
     assert "circulex_runtime_deploy_key" in decoded
     assert "aws ssm get-parameter" not in decoded
     assert "circulex-agent-runtime.service" in decoded
@@ -174,6 +176,9 @@ async def test_internal_sandbox_github_token_endpoint_and_record_prs(
     # Workflow input carries TargetRepositorySpec and SANDBOX_API_JWT
     assert len(captured_inputs) == 1
     wf_input = captured_inputs[0]
+    upload_kwargs = mock_s3["generate_upload_url"].call_args.kwargs
+    expected_s3_key = f"{upload_kwargs['scope'].value}/{upload_kwargs['object_key']}"
+    assert wf_input.s3_object_key == expected_s3_key
     assert len(wf_input.repositories) == 1
     assert wf_input.repositories[0].full_name == "global-finbank/transaction-rules"
     sandbox_jwt = wf_input.sandbox_api_jwt

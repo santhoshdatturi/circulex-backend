@@ -21,6 +21,7 @@ from app.core.errors import (
     ValidationFailed,
 )
 from app.infrastructure.providers import temporal as temporal_provider
+from app.infrastructure.storage.enums import StorageScope
 from app.models.circular import (
     CircularCreate,
     CircularRepository,
@@ -110,7 +111,7 @@ async def create_circular(
             code=ErrorCode.INVALID_FILE_STATE,
             context={"file_id": str(payload.file_id)},
         )
-    s3_object_key = str(activated_row[1])
+    s3_object_key = f"{StorageScope.CIRCULAR.value}/{activated_row[1]}"
 
     target_repo_ids = await _validate_team_repositories(
         db, payload.repository_ids, team_id
@@ -218,7 +219,7 @@ async def retry_circular(
     if circular.file is None:
         raise FileNotFound(str(circular.file_id))
 
-    s3_object_key = circular.file.object_key
+    s3_object_key = f"{StorageScope.CIRCULAR.value}/{circular.file.object_key}"
     target_repo_ids = [link.repository_id for link in circular.repositories]
     now = datetime.now(UTC)
     for link in circular.repositories:

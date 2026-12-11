@@ -61,6 +61,8 @@ def build_sandbox_user_data(
         f"TEMPORAL_ADDRESS={shlex.quote(settings.TEMPORAL_ADDRESS)}",
         f"TEMPORAL_NAMESPACE={shlex.quote(settings.TEMPORAL_NAMESPACE)}",
         f"TEMPORAL_TASK_QUEUE={shlex.quote(temporal_task_queue)}",
+        f"TEMPORAL_API_KEY={shlex.quote(settings.TEMPORAL_API_KEY)}",
+        f"TEMPORAL_TLS_ENABLED={shlex.quote('true' if (settings.TEMPORAL_TLS_ENABLED or settings.TEMPORAL_API_KEY) else 'false')}",
         f"AI_GATEWAY_URL={shlex.quote(settings.AI_GATEWAY_URL)}",
         f"AI_GATEWAY_API_KEY={shlex.quote(settings.AI_GATEWAY_API_KEY)}",
         f"MODEL_REASONING={shlex.quote(settings.MODEL_REASONING)}",
@@ -84,7 +86,7 @@ def build_sandbox_user_data(
                     "DEPLOY_KEY",
                     "chmod 600 /home/ubuntu/.ssh/circulex_runtime_deploy_key",
                     "chown -R ubuntu:ubuntu /home/ubuntu/.ssh",
-                    "export GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key -o IdentitiesOnly=yes'",
+                    "export GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/ubuntu/.ssh/known_hosts -o StrictHostKeyChecking=accept-new'",
                 ]
             )
         lines.extend(
@@ -101,6 +103,7 @@ def build_sandbox_user_data(
             "if [ -f pyproject.toml ]; then",
             "  uv sync --frozen || uv sync",
             "fi",
+            "chown -R ubuntu:ubuntu /opt/circulex/circulex-agent-runtime",
             "",
             "# Register systemd service so circulex-agent-runtime auto-starts on stop/start resume",
             "cat <<'SERVICE' > /etc/systemd/system/circulex-agent-runtime.service",
