@@ -1,11 +1,145 @@
+import json
+import os
 import urllib.parse
+from enum import StrEnum
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional, override
 
+import boto3
+from botocore.exceptions import ClientError
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def normalize_multiline_secret(value: str) -> str:
+    """Normalizes single-line secrets that encode newlines as literal `\\n`."""
+    cleaned = value.strip()
+    if "\\n" in cleaned and "\n" not in cleaned:
+        return cleaned.replace("\\n", "\n")
+    return cleaned
+
+
+def _parse_json_object(raw: str, source: str) -> dict[str, Any]:
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{source} must contain a JSON object.")
+    return parsed
+
+
+def _should_load_aws_config() -> bool:
+    """Returns True when AWS Secrets Manager / SSM config loading is enabled."""
+    flag = os.environ.get("AWS_CONFIG_ENABLED", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    return os.environ.get(
+        "ENV", ""
+    ).strip().lower() == "production" and not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def load_aws_config(
+    *,
+    secret_id: str | None = None,
+    ssm_param: str | None = None,
+    region_name: str | None = None,
+    secrets_client: Any | None = None,
+    ssm_client: Any | None = None,
+) -> dict[str, Any]:
+    """Loads non-secret JSON from SSM Parameter Store and secret JSON from Secrets Manager."""
+    region = region_name or os.environ.get("AWS_REGION", "ap-south-2")
+    resolved_secret = (
+        secret_id
+        if secret_id is not None
+        else os.environ.get("AWS_SECRETS_MANAGER_ID", "circulex/prod/backend")
+    ).strip()
+    resolved_ssm = (
+        ssm_param
+        if ssm_param is not None
+        else os.environ.get("AWS_SSM_CONFIG_PARAM", "/circulex/prod/backend")
+    ).strip()
+
+    merged: dict[str, Any] = {}
+
+    if resolved_ssm:
+        ssm = ssm_client or boto3.client("ssm", region_name=region)
+        try:
+            resp = ssm.get_parameter(Name=resolved_ssm, WithDecryption=True)
+            raw_ssm = str(resp.get("Parameter", {}).get("Value", "")).strip()
+            merged.update(
+                _parse_json_object(raw_ssm, f"SSM parameter {resolved_ssm!r}")
+            )
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ParameterNotFound":
+                raise RuntimeError(
+                    f"SSM config parameter {resolved_ssm!r} was not found in region {region!r}. "
+                    "Set AWS_SSM_CONFIG_PARAM='' to disable SSM loading."
+                ) from exc
+            raise RuntimeError(
+                f"Failed to load SSM config parameter {resolved_ssm!r}: {exc}"
+            ) from exc
+
+    if resolved_secret:
+        sm = secrets_client or boto3.client("secretsmanager", region_name=region)
+        try:
+            resp = sm.get_secret_value(SecretId=resolved_secret)
+        except ClientError as exc:
+            raise RuntimeError(
+                f"Failed to load Secrets Manager secret {resolved_secret!r}: {exc}"
+            ) from exc
+        raw_secret = str(resp.get("SecretString", "")).strip()
+        merged.update(
+            _parse_json_object(
+                raw_secret, f"Secrets Manager secret {resolved_secret!r}"
+            )
+        )
+
+    return merged
+
+
+class _AwsConfigSettingsSource(PydanticBaseSettingsSource):
+    """Pydantic settings source backed by AWS SSM Parameter Store and Secrets Manager."""
+
+    def __init__(self, settings_cls: type[BaseSettings]) -> None:
+        super().__init__(settings_cls)
+        self._data: dict[str, Any] | None = None
+
+    def _get_data(self) -> dict[str, Any]:
+        if self._data is None:
+            self._data = load_aws_config()
+        return self._data
+
+    @override
+    def get_field_value(
+        self, field: FieldInfo, field_name: str
+    ) -> tuple[Any, str, bool]:
+        del field
+        data = self._get_data()
+        if field_name in data:
+            return data[field_name], field_name, False
+        return None, field_name, False
+
+    @override
+    def __call__(self) -> dict[str, Any]:
+        return dict(self._get_data())
+
+
+class Environment(StrEnum):
+    DEVELOPMENT = "development"
+    LOCAL = "local"
+    TEST = "test"
+    STAGING = "staging"
+    PRODUCTION = "production"
 
 
 class Settings(BaseSettings):
@@ -15,7 +149,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    ENV: str = "production"
+    ENV: Environment = Environment.DEVELOPMENT
     DEBUG: bool = False
     API_V1_STR: str = "/v1"
     BACKEND_API_URL: str = "http://localhost:8000"  # Reachable backend URL injected into EC2 sandbox.env for on-demand token requests
@@ -39,7 +173,7 @@ class Settings(BaseSettings):
     # AWS S3 Storage
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None
-    AWS_REGION: str = "ap-south-1"
+    AWS_REGION: str = "ap-south-2"
     AWS_S3_BUCKET_NAME: str = "circulex"
     AWS_S3_ENDPOINT_URL: Optional[str] = None
     CLEANUP_WEBHOOK_SECRET: str = ""
@@ -52,6 +186,8 @@ class Settings(BaseSettings):
     GITHUB_APP_CLIENT_ID: str = ""
     GITHUB_APP_CLIENT_SECRET: str = ""
     GITHUB_APP_SLUG: str = "circulex-app"
+    # Inline PEM text (used in prod via Secrets Manager) takes precedence over file path
+    GITHUB_APP_PRIVATE_KEY: str = ""
     GITHUB_APP_PRIVATE_KEY_PATH: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
     GITHUB_STATE_SECRET: str = ""
@@ -79,8 +215,9 @@ class Settings(BaseSettings):
         ""  # IAM Role ARN for S3/Secrets access inside EC2
     )
     # Bootstrap & Lifecycle behavior:
-    # Optional Git URL for circulex-agent-runtime so UserData pulls latest agent code on boot
+    # Optional Git URL & read-only deploy key for circulex-agent-runtime pulled on EC2 boot
     EC2_AGENT_RUNTIME_REPO_URL: str = ""
+    EC2_AGENT_RUNTIME_DEPLOY_KEY: str = ""
     # If true, stops EC2 while waiting for GitHub PR review (saves compute cost, adds ~30-60s resume)
     EC2_SANDBOX_STOP_ON_PR_WAIT: bool = True
 
@@ -88,11 +225,15 @@ class Settings(BaseSettings):
     SANDBOX_JWT_SECRET: str = ""
 
     # AI Gateway & deterministic model IDs injected into EC2 sandbox.env
-    # (AI_GATEWAY_API_KEY itself is read by the runtime from AWS SSM /circulex/sandbox/ai-gateway-api-key)
     AI_GATEWAY_URL: str = ""
+    AI_GATEWAY_API_KEY: str = ""
     MODEL_REASONING: str = ""
     MODEL_EXTRACTION: str = ""
     MODEL_CODING: str = ""
+
+    # AWS production config sources (activated when ENV=production in OS env or AWS_CONFIG_ENABLED=true)
+    AWS_SECRETS_MANAGER_ID: str = "circulex/prod/backend"
+    AWS_SSM_CONFIG_PARAM: str = "/circulex/prod/backend"
 
     # Temporal Durable Execution (Orchestration between Backend, Control-Plane Worker & EC2 Sandbox)
     TEMPORAL_ADDRESS: str = (
@@ -112,6 +253,50 @@ class Settings(BaseSettings):
     TEMPORAL_PR_REVIEW_TIMEOUT_DAYS: int = (
         14  # Max days workflow waits for PR merge/close before terminating EC2
     )
+
+    @classmethod
+    @override
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        sources: list[PydanticBaseSettingsSource] = [
+            init_settings,
+            env_settings,
+            dotenv_settings,
+        ]
+        if _should_load_aws_config():
+            sources.append(_AwsConfigSettingsSource(settings_cls))
+        sources.append(file_secret_settings)
+        return tuple(sources)
+
+    def validate_production(self) -> None:
+        """Fail fast on startup if production is running with dev defaults or missing secrets."""
+        if self.ENV != Environment.PRODUCTION:
+            return
+
+        errors: list[str] = []
+        if not self.DATABASE_URL.strip() or self.DATABASE_URL.startswith("sqlite"):
+            errors.append("DATABASE_URL must be a PostgreSQL URL (not SQLite)")
+        backend_host = urllib.parse.urlsplit(self.BACKEND_API_URL).hostname or ""
+        if not self.BACKEND_API_URL.strip() or backend_host in (
+            "localhost",
+            "127.0.0.1",
+        ):
+            errors.append("BACKEND_API_URL must be a reachable non-localhost URL")
+        for secret_field in (
+            "CLERK_SECRET_KEY",
+            "SANDBOX_JWT_SECRET",
+            "MCP_ENCRYPTION_KEYS",
+        ):
+            if not str(getattr(self, secret_field)).strip():
+                errors.append(f"{secret_field} must be set")
+        if errors:
+            raise RuntimeError(f"Invalid production configuration: {'; '.join(errors)}")
 
     def resolve_github_private_key_path(self) -> Path | None:
         raw_path = self.GITHUB_APP_PRIVATE_KEY_PATH.strip()

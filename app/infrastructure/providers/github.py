@@ -6,7 +6,7 @@ from typing import Any, TypedDict
 import httpx
 import jwt
 
-from app.core.config import settings
+from app.core.config import normalize_multiline_secret, settings
 from app.core.errors import (
     DependencyUnavailable,
     ExternalServiceFailed,
@@ -27,6 +27,10 @@ def _read_private_key_cached(resolved_path: str, mtime_ns: int) -> str:
 
 
 def _load_github_private_key() -> str:
+    inline_key = normalize_multiline_secret(settings.GITHUB_APP_PRIVATE_KEY)
+    if inline_key:
+        return inline_key
+
     key_path = settings.resolve_github_private_key_path()
     if key_path is None:
         return ""

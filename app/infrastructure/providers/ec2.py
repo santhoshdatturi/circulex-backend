@@ -8,7 +8,7 @@ from typing import Any
 import aioboto3
 from botocore.exceptions import ClientError
 
-from app.core.config import settings
+from app.core.config import normalize_multiline_secret, settings
 
 logger = logging.getLogger(__name__)
 _session: aioboto3.Session | None = None
@@ -62,23 +62,33 @@ def build_sandbox_user_data(
         f"TEMPORAL_NAMESPACE={shlex.quote(settings.TEMPORAL_NAMESPACE)}",
         f"TEMPORAL_TASK_QUEUE={shlex.quote(temporal_task_queue)}",
         f"AI_GATEWAY_URL={shlex.quote(settings.AI_GATEWAY_URL)}",
+        f"AI_GATEWAY_API_KEY={shlex.quote(settings.AI_GATEWAY_API_KEY)}",
         f"MODEL_REASONING={shlex.quote(settings.MODEL_REASONING)}",
         f"MODEL_EXTRACTION={shlex.quote(settings.MODEL_EXTRACTION)}",
         f"MODEL_CODING={shlex.quote(settings.MODEL_CODING)}",
         "EOF",
+        "chown ubuntu:ubuntu /opt/circulex/sandbox.env && chmod 600 /opt/circulex/sandbox.env",
         "",
         'export PATH="/home/ubuntu/.local/bin:$PATH"',
         "cd /opt/circulex/circulex-agent-runtime",
     ]
     if runtime_repo:
+        deploy_key = normalize_multiline_secret(settings.EC2_AGENT_RUNTIME_DEPLOY_KEY)
+        if deploy_key:
+            lines.extend(
+                [
+                    "mkdir -p /home/ubuntu/.ssh && chmod 700 /home/ubuntu/.ssh",
+                    "ssh-keyscan -H github.com >> /home/ubuntu/.ssh/known_hosts 2>/dev/null || true",
+                    "cat <<'DEPLOY_KEY' > /home/ubuntu/.ssh/circulex_runtime_deploy_key",
+                    deploy_key,
+                    "DEPLOY_KEY",
+                    "chmod 600 /home/ubuntu/.ssh/circulex_runtime_deploy_key",
+                    "chown -R ubuntu:ubuntu /home/ubuntu/.ssh",
+                    "export GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key -o IdentitiesOnly=yes'",
+                ]
+            )
         lines.extend(
             [
-                "mkdir -p /home/ubuntu/.ssh && chmod 700 /home/ubuntu/.ssh",
-                "ssh-keyscan -H github.com >> /home/ubuntu/.ssh/known_hosts 2>/dev/null || true",
-                f"aws ssm get-parameter --region {shlex.quote(settings.AWS_REGION)} --name /circulex/sandbox/github-deploy-key --with-decryption --query Parameter.Value --output text > /home/ubuntu/.ssh/circulex_runtime_deploy_key",
-                "chmod 600 /home/ubuntu/.ssh/circulex_runtime_deploy_key",
-                "chown -R ubuntu:ubuntu /home/ubuntu/.ssh",
-                "export GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key -o IdentitiesOnly=yes'",
                 "if [ ! -d .git ]; then",
                 f"  git clone {shlex.quote(runtime_repo)} .",
                 "else",

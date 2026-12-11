@@ -14,7 +14,7 @@ variable "aws_region" {
 
 variable "builder_instance_type" {
   type        = string
-  default     = "t3.medium"
+  default     = "c7i-flex.large"
   description = "Instance type used ONLY by Packer's temporary builder VM (not locked into the AMI)."
 }
 
@@ -80,13 +80,7 @@ build {
     inline = [
       "set -euo pipefail",
       "sudo apt-get update -y",
-      "sudo apt-get install -y git curl jq ca-certificates build-essential unzip",
-
-      # AWS CLI v2
-      "curl -fsSL 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip' -o /tmp/awscliv2.zip",
-      "unzip -q /tmp/awscliv2.zip -d /tmp",
-      "sudo /tmp/aws/install",
-      "rm -rf /tmp/aws /tmp/awscliv2.zip",
+      "sudo apt-get install -y git curl jq ca-certificates build-essential",
 
       # uv (manages Python 3.12+ and per-repo virtualenvs)
       "curl -LsSf https://astral.sh/uv/install.sh | sh",

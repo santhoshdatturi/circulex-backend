@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 async def run_worker() -> None:
     """Starts the Temporal control-plane worker for EC2 lifecycle orchestration."""
     logging.basicConfig(level=logging.INFO)
+    settings.validate_production()
     client = await get_temporal_client()
     worker = Worker(
         client,

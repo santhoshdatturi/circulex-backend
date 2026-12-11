@@ -47,6 +47,22 @@ FastAPI backend for the Circulex regulatory compliance platform—handling multi
 
    > **Note (S3 CORS):** Because the frontend uploads files directly from the browser using presigned PUT URLs, configure CORS on your S3 bucket to allow `GET`, `PUT`, and `HEAD` from your frontend origin(s) with `AllowedHeaders: ["*"]` and `ExposeHeaders: ["ETag"]`.
 
+### Production AWS Config (`systemd` / OS Environment Contract)
+
+When running on AWS (no `.env` file), `app/core/config.py` loads configuration directly via `boto3` from AWS SSM Parameter Store (non-secret JSON at `AWS_SSM_CONFIG_PARAM`, default `/circulex/prod/backend`) and AWS Secrets Manager (secret JSON at `AWS_SECRETS_MANAGER_ID`, default `circulex/prod/backend`).
+
+Because `pydantic-settings` decides which config sources to attach before `.env` is parsed, **you must set these as OS environment variables** (e.g., in your `systemd` unit files for `circulex-api` and `circulex-worker`):
+
+```ini
+[Service]
+Environment=ENV=production
+Environment=AWS_REGION=ap-south-2
+```
+
+- `ENV=production` (or `AWS_CONFIG_ENABLED=true`) activates AWS config loading and `settings.validate_production()` startup checks.
+- `AWS_REGION` must match the region of your Secrets Manager secret and SSM parameter (`ap-south-2`).
+- Set `AWS_SSM_CONFIG_PARAM=` (empty string) if you intentionally want to disable SSM Parameter Store loading; otherwise a missing parameter fails fast on startup.
+
 3. **Run database migrations**
 
    ```bash

@@ -16,6 +16,7 @@ from app.infrastructure.providers.temporal import (
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    settings.validate_production()
     await init_s3_client()
     await init_temporal_client()
     try:

@@ -95,7 +95,22 @@ async def _setup_repo_and_create_circular(
     return headers, repo_id, circular_resp.json()
 
 
-async def test_build_sandbox_user_data_contains_runtime_env() -> None:
+async def test_build_sandbox_user_data_contains_runtime_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ec2_provider.settings, "AI_GATEWAY_API_KEY", "test-ai-gateway-key"
+    )
+    monkeypatch.setattr(
+        ec2_provider.settings,
+        "EC2_AGENT_RUNTIME_REPO_URL",
+        "git@github.com:org/circulex-agent-runtime.git",
+    )
+    monkeypatch.setattr(
+        ec2_provider.settings,
+        "EC2_AGENT_RUNTIME_DEPLOY_KEY",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----",
+    )
     encoded = ec2_provider.build_sandbox_user_data(
         circular_id="circ-123",
         s3_object_key="circulars/team-abc/file.pdf",
@@ -106,7 +121,10 @@ async def test_build_sandbox_user_data_contains_runtime_env() -> None:
     assert "CIRCULAR_S3_KEY=circulars/team-abc/file.pdf" in decoded
     assert "BACKEND_API_URL=" in decoded
     assert "SANDBOX_API_JWT=" in decoded
+    assert "AI_GATEWAY_API_KEY=test-ai-gateway-key" in decoded
     assert "TEMPORAL_TASK_QUEUE=sandbox-circ-123" in decoded
+    assert "circulex_runtime_deploy_key" in decoded
+    assert "aws ssm get-parameter" not in decoded
     assert "circulex-agent-runtime.service" in decoded
     assert "circulex-agent-runtime" in decoded
 

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import AsyncClient
@@ -658,3 +659,91 @@ def test_github_app_jwt_uses_client_id_and_relative_key_path(
     )
     assert "pem" not in exc_info.value.safe_message.lower()
     assert exc_info.value.context == {"reason": "github_app_private_key_missing"}
+
+
+def test_github_app_inline_private_key_and_aws_config_loader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem_text = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    monkeypatch.setattr(settings, "GITHUB_APP_CLIENT_ID", "Iv23liInlineClientId")
+    monkeypatch.setattr(settings, "GITHUB_APP_PRIVATE_KEY", pem_text)
+    monkeypatch.setattr(settings, "GITHUB_APP_PRIVATE_KEY_PATH", ".secrets/missing.pem")
+
+    token = github_provider.create_app_jwt()
+    decoded = jwt.decode(
+        token,
+        private_key.public_key(),
+        algorithms=["RS256"],
+    )
+    assert decoded["iss"] == "Iv23liInlineClientId"
+
+    class _FakeSsm:
+        def get_parameter(self, Name: str, WithDecryption: bool) -> dict[str, object]:
+            assert Name == "/circulex/prod/backend"
+            assert WithDecryption is True
+            return {
+                "Parameter": {
+                    "Value": '{"ENV": "production", "SANDBOX_JWT_SECRET": "ssm-fallback"}'
+                }
+            }
+
+    class _FakeSecrets:
+        def get_secret_value(self, SecretId: str) -> dict[str, object]:
+            assert SecretId == "circulex/prod/backend"
+            return {
+                "SecretString": '{"SANDBOX_JWT_SECRET": "sm-secret", "AI_GATEWAY_API_KEY": "ai-key"}'
+            }
+
+    loaded = config_module.load_aws_config(
+        secret_id="circulex/prod/backend",
+        ssm_param="/circulex/prod/backend",
+        region_name="ap-south-2",
+        secrets_client=_FakeSecrets(),
+        ssm_client=_FakeSsm(),
+    )
+    assert loaded == {
+        "ENV": "production",
+        "SANDBOX_JWT_SECRET": "sm-secret",
+        "AI_GATEWAY_API_KEY": "ai-key",
+    }
+
+
+def test_validate_production_rejects_dev_defaults_and_missing_ssm() -> None:
+    dev_cfg = config_module.Settings(ENV=config_module.Environment.DEVELOPMENT)
+    dev_cfg.validate_production()
+
+    bad_prod_cfg = config_module.Settings(ENV=config_module.Environment.PRODUCTION)
+    with pytest.raises(RuntimeError, match="Invalid production configuration"):
+        bad_prod_cfg.validate_production()
+
+    valid_prod_cfg = config_module.Settings(
+        ENV=config_module.Environment.PRODUCTION,
+        DATABASE_URL="postgresql+asyncpg://user:pass@db.example.com:5432/circulex",
+        BACKEND_API_URL="https://api.circulex.example.com",
+        CLERK_SECRET_KEY="sk_live_test",
+        SANDBOX_JWT_SECRET="prod-jwt-secret",
+        MCP_ENCRYPTION_KEYS="fernet-key",
+    )
+    valid_prod_cfg.validate_production()
+
+    class _MissingSsm:
+        def get_parameter(self, Name: str, WithDecryption: bool) -> dict[str, object]:
+            del Name, WithDecryption
+            raise ClientError(
+                {"Error": {"Code": "ParameterNotFound", "Message": "Not found"}},
+                "GetParameter",
+            )
+
+    with pytest.raises(RuntimeError, match="was not found"):
+        config_module.load_aws_config(
+            secret_id="",
+            ssm_param="/circulex/prod/missing",
+            region_name="ap-south-2",
+            ssm_client=_MissingSsm(),
+        )
