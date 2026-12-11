@@ -116,7 +116,7 @@ def build_sandbox_user_data(
             "User=ubuntu",
             "WorkingDirectory=/opt/circulex/circulex-agent-runtime",
             "EnvironmentFile=/opt/circulex/sandbox.env",
-            "Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin",
+            "Environment=PATH=/home/ubuntu/.local/share/mise/shims:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin",
             "ExecStart=/home/ubuntu/.local/bin/uv run circulex-agent-runtime",
             "Restart=always",
             "RestartSec=5",
