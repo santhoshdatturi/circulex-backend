@@ -127,6 +127,11 @@ async def test_build_sandbox_user_data_contains_runtime_env(
     assert "TEMPORAL_TLS_ENABLED=" in decoded
     assert "circulex_runtime_deploy_key" in decoded
     assert "aws ssm get-parameter" not in decoded
+    assert "sudo -u ubuntu -H env" in decoded
+    assert (
+        "chown -R ubuntu:ubuntu /opt/circulex/circulex-agent-runtime /opt/circulex/workspace"
+        in decoded
+    )
     assert "circulex-agent-runtime.service" in decoded
     assert "circulex-agent-runtime" in decoded
 

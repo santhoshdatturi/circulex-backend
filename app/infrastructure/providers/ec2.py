@@ -51,6 +51,9 @@ def build_sandbox_user_data(
         "set -euo pipefail",
         "exec > >(tee /var/log/circulex-bootstrap.log) 2>&1",
         "",
+        "mkdir -p /opt/circulex/circulex-agent-runtime /opt/circulex/workspace",
+        "chown -R ubuntu:ubuntu /opt/circulex/circulex-agent-runtime /opt/circulex/workspace",
+        "",
         "cat <<'EOF' > /opt/circulex/sandbox.env",
         f"CIRCULAR_ID={shlex.quote(circular_id)}",
         f"AWS_REGION={shlex.quote(settings.AWS_REGION)}",
@@ -71,11 +74,11 @@ def build_sandbox_user_data(
         "EOF",
         "chown ubuntu:ubuntu /opt/circulex/sandbox.env && chmod 600 /opt/circulex/sandbox.env",
         "",
-        'export PATH="/home/ubuntu/.local/bin:$PATH"',
         "cd /opt/circulex/circulex-agent-runtime",
     ]
     if runtime_repo:
         deploy_key = normalize_multiline_secret(settings.EC2_AGENT_RUNTIME_DEPLOY_KEY)
+        ssh_env = ""
         if deploy_key:
             lines.extend(
                 [
@@ -86,24 +89,27 @@ def build_sandbox_user_data(
                     "DEPLOY_KEY",
                     "chmod 600 /home/ubuntu/.ssh/circulex_runtime_deploy_key",
                     "chown -R ubuntu:ubuntu /home/ubuntu/.ssh",
-                    "export GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/ubuntu/.ssh/known_hosts -o StrictHostKeyChecking=accept-new'",
                 ]
+            )
+            ssh_env = (
+                "GIT_SSH_COMMAND='ssh -i /home/ubuntu/.ssh/circulex_runtime_deploy_key "
+                "-o IdentitiesOnly=yes -o UserKnownHostsFile=/home/ubuntu/.ssh/known_hosts "
+                "-o StrictHostKeyChecking=accept-new' "
             )
         lines.extend(
             [
                 "if [ ! -d .git ]; then",
-                f"  git clone {shlex.quote(runtime_repo)} .",
+                f"  sudo -u ubuntu -H env {ssh_env}git clone {shlex.quote(runtime_repo)} .",
                 "else",
-                "  git pull --ff-only",
+                f"  sudo -u ubuntu -H env {ssh_env}git pull --ff-only",
                 "fi",
             ]
         )
     lines.extend(
         [
             "if [ -f pyproject.toml ]; then",
-            "  uv sync --frozen || uv sync",
+            "  sudo -u ubuntu -H env PATH=\"/home/ubuntu/.local/bin:$PATH\" bash -lc 'uv sync --frozen || uv sync'",
             "fi",
-            "chown -R ubuntu:ubuntu /opt/circulex/circulex-agent-runtime",
             "",
             "# Register systemd service so circulex-agent-runtime auto-starts on stop/start resume",
             "cat <<'SERVICE' > /etc/systemd/system/circulex-agent-runtime.service",
