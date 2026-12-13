@@ -39,13 +39,13 @@ When Temporal executes `provision_sandbox_ec2`, [`provision_sandbox_instance`](.
 
 [`build_sandbox_user_data`](../app/infrastructure/providers/ec2.py#L40) generates a base64-encoded `bash` script executed as `root` on initial instance boot:
 
-### Step 1: Shell safety & logging
+### Step 1: Shell safety, logging & AppArmor `userns` profile for `box`
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 exec > >(tee /var/log/circulex-bootstrap.log) 2>&1
 ```
-All bootstrap stdout/stderr is captured in `/var/log/circulex-bootstrap.log`.
+All bootstrap stdout/stderr is captured in `/var/log/circulex-bootstrap.log`. To keep Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns=1` enabled for sandboxed workloads while allowing `box` to create its namespace (`H0401`), `box` and `strands-box-contain-trampoline` are placed in root-owned `/opt/strands-box/` (with `/home/ubuntu/.local/bin/box` symlinked) and granted `userns,` via `/etc/apparmor.d/strands-box-contain-trampoline`. Additionally, `provision_sandbox_instance` enforces IMDSv2 (`HttpTokens=required`, `HttpPutResponseHopLimit=1`).
 
 ### Step 2: Write `/opt/circulex/sandbox.env`
 Writes shell-quoted environment variables read by the `systemd` unit:

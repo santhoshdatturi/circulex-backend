@@ -91,6 +91,10 @@ build {
 
       # strands-agents/box (OS-level sandbox + Dogwood policy + credential injection)
       "curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | sh",
+      # Move box & strands-box-contain-trampoline to a root-owned path and load AppArmor `userns` profile
+      "BOX_BIN=\"$(readlink -f \"$HOME/.local/bin/box\")\" && BOX_DIR=\"$(dirname \"$BOX_BIN\")\" && sudo mkdir -p /opt/strands-box && if [ \"$BOX_DIR\" = \"$HOME/.local/bin\" ]; then for bin in \"$HOME/.local/bin/box\" \"$HOME/.local/bin/strands-box\"*; do [ -e \"$bin\" ] && sudo cp -a \"$bin\" /opt/strands-box/; done; else sudo cp -a \"$BOX_DIR\"/. /opt/strands-box/; fi && sudo chown -R root:root /opt/strands-box && sudo chmod 755 /opt/strands-box /opt/strands-box/* && ln -sf /opt/strands-box/box \"$HOME/.local/bin/box\"",
+      "printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\n\\nprofile strands-box-contain-trampoline /opt/strands-box/strands-box-contain-trampoline flags=(unconfined) {\\n    userns,\\n    include if exists <local/strands-box-contain-trampoline>\\n}\\n' | sudo tee /etc/apparmor.d/strands-box-contain-trampoline >/dev/null",
+      "if command -v apparmor_parser >/dev/null 2>&1 && [ -f /opt/strands-box/strands-box-contain-trampoline ]; then sudo apparmor_parser -r -W /etc/apparmor.d/strands-box-contain-trampoline; fi",
 
       # Goose CLI coding agent (skip interactive tty configure during AMI build)
       "curl -fsSL https://github.com/block/goose/releases/latest/download/download_cli.sh | CONFIGURE=false bash",

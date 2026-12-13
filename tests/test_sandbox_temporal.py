@@ -132,6 +132,8 @@ async def test_build_sandbox_user_data_contains_runtime_env(
         "chown -R ubuntu:ubuntu /opt/circulex/circulex-agent-runtime /opt/circulex/workspace"
         in decoded
     )
+    assert "/etc/apparmor.d/strands-box-contain-trampoline" in decoded
+    assert "kernel.apparmor_restrict_unprivileged_userns=1" in decoded
     assert "circulex-agent-runtime.service" in decoded
     assert "circulex-agent-runtime" in decoded
 
@@ -297,6 +299,11 @@ async def test_provision_sandbox_instance_uses_ec2_run_instances(
     kwargs = run_instances_mock.call_args.kwargs
     assert kwargs["ImageId"] == "ami-0123456789abcdef0"
     assert kwargs["InstanceType"] == "t3.medium"
+    assert kwargs["MetadataOptions"] == {
+        "HttpEndpoint": "enabled",
+        "HttpTokens": "required",
+        "HttpPutResponseHopLimit": 1,
+    }
 
 
 async def test_provision_sandbox_instance_retries_subnets_and_free_tier_fallbacks(
