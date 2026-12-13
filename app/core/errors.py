@@ -26,6 +26,8 @@ class ErrorCode(StrEnum):
     MCP_AUTH_FAILED = "mcp_auth_failed"
     MCP_CONNECTION_FAILED = "mcp_connection_failed"
     SANDBOX_NOT_FOUND = "sandbox_not_found"
+    COMPLIANCE_REPORT_NOT_FOUND = "compliance_report_not_found"
+    PROPOSAL_NOT_FOUND = "proposal_not_found"
     WORKFLOW_UNAVAILABLE = "workflow_unavailable"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
@@ -220,4 +222,22 @@ class SandboxNotFound(NotFoundError):
             "Sandbox instance not found for circular.",
             code=ErrorCode.SANDBOX_NOT_FOUND,
             context={"circular_id": circular_id},
+        )
+
+
+class ComplianceReportNotFound(NotFoundError):
+    def __init__(self, circular_id: str) -> None:
+        super().__init__(
+            "Compliance report not found for circular.",
+            code=ErrorCode.COMPLIANCE_REPORT_NOT_FOUND,
+            context={"circular_id": circular_id},
+        )
+
+
+class ProposalNotFound(NotFoundError):
+    def __init__(self, proposal_id: str, circular_id: str) -> None:
+        super().__init__(
+            "Parameter change proposal not found.",
+            code=ErrorCode.PROPOSAL_NOT_FOUND,
+            context={"proposal_id": proposal_id, "circular_id": circular_id},
         )

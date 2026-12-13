@@ -119,14 +119,21 @@ class CircularImplementationWorkflow:
                     retry_policy=default_retry,
                 )
 
+            next_status = "pr_open" if pr_results else "awaiting_review"
             await workflow.execute_activity(
                 "update_circular_status",
                 UpdateCircularStatusInput(
-                    circular_id=payload.circular_id, status="pr_open"
+                    circular_id=payload.circular_id, status=next_status
                 ),
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=default_retry,
             )
+
+            # If no PRs were opened (e.g. Maker-Checker DB parameter proposals only),
+            # terminate the EC2 sandbox immediately instead of waiting for GitHub webhooks.
+            if not pr_results:
+                final_status = "awaiting_review"
+                return final_status
 
             # Human-in-the-loop PR review cycle (bounded by pr_review_timeout_days)
             review_deadline = workflow.now() + timedelta(

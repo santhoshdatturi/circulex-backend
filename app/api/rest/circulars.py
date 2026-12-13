@@ -8,9 +8,12 @@ from sqlmodel import col, select
 
 from app.api.dependencies import (
     get_current_team_id,
+    get_current_team_role,
     get_current_user_id,
     require_team_analyst,
+    require_team_reviewer,
 )
+from app.core.constants import TeamRole
 from app.core.errors import CircularNotFound, SandboxNotFound
 from app.infrastructure.database import get_db_session
 from app.models.circular import (
@@ -20,8 +23,15 @@ from app.models.circular import (
     CircularUpdate,
     RegulatoryCircular,
 )
+from app.models.compliance_report import (
+    ApplyProposalRequest,
+    CheckerDecisionRequest,
+    ComplianceReportRead,
+    MakerSubmitRequest,
+    ParameterProposalView,
+)
 from app.models.sandbox import SandboxInstance, SandboxInstanceRead
-from app.services import circular_service
+from app.services import circular_service, compliance_report_service
 
 router = APIRouter(
     prefix="/circulars",
@@ -159,3 +169,88 @@ async def get_circular_sandbox(
     if sandbox is None:
         raise SandboxNotFound(str(circular_id))
     return SandboxInstanceRead.model_validate(sandbox)
+
+
+@router.get("/{circular_id}/report", response_model=ComplianceReportRead)
+async def get_circular_compliance_report(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_current_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ComplianceReportRead:
+    """Returns the compliance report and Maker-Checker parameter proposals for a circular."""
+    return await compliance_report_service.get_compliance_report(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+
+
+@router.post(
+    "/{circular_id}/parameter-proposals/{proposal_id}/submit",
+    response_model=ParameterProposalView,
+)
+async def submit_parameter_proposal(
+    circular_id: UUID,
+    proposal_id: str,
+    payload: MakerSubmitRequest,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    team_id: Annotated[str, Depends(require_team_analyst)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ParameterProposalView:
+    """Maker step: submits or updates a proposed parameter value for checker verification."""
+    return await compliance_report_service.submit_maker_proposal(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        proposal_id=proposal_id,
+        user_id=user_id,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/{circular_id}/parameter-proposals/{proposal_id}/decide",
+    response_model=ParameterProposalView,
+)
+async def decide_parameter_proposal(
+    circular_id: UUID,
+    proposal_id: str,
+    payload: CheckerDecisionRequest,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    team_id: Annotated[str, Depends(require_team_reviewer)],
+    team_role: Annotated[TeamRole, Depends(get_current_team_role)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ParameterProposalView:
+    """Checker step: approves or rejects a maker-submitted parameter change proposal."""
+    return await compliance_report_service.decide_checker_proposal(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        proposal_id=proposal_id,
+        user_id=user_id,
+        team_role=team_role,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/{circular_id}/parameter-proposals/{proposal_id}/apply",
+    response_model=ParameterProposalView,
+)
+async def apply_parameter_proposal(
+    circular_id: UUID,
+    proposal_id: str,
+    payload: ApplyProposalRequest,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    team_id: Annotated[str, Depends(require_team_analyst)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ParameterProposalView:
+    """Marks a checker-approved parameter proposal as applied."""
+    return await compliance_report_service.apply_parameter_proposal(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        proposal_id=proposal_id,
+        user_id=user_id,
+        payload=payload,
+    )

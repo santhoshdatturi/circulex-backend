@@ -18,6 +18,7 @@ class CircularStatus(StrEnum):
     UPLOADED = "uploaded"
     QUEUED = "queued"
     PROCESSING = "processing"
+    AWAITING_REVIEW = "awaiting_review"
     PR_OPEN = "pr_open"
     MERGED = "merged"
     FAILED = "failed"

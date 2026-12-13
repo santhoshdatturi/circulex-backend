@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import jwt
 import pytest
@@ -13,7 +14,9 @@ from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import AsyncClient
+from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col
 from svix.webhooks import Webhook
 
 from app.core import config as config_module
@@ -21,6 +24,7 @@ from app.core.config import settings
 from app.core.errors import DependencyUnavailable
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.storage import operations as storage_ops
+from app.models.circular import CircularStatus, RegulatoryCircular
 from app.models.file import StoredFile
 from app.services import auth_service
 
@@ -747,3 +751,176 @@ def test_validate_production_rejects_dev_defaults_and_missing_ssm() -> None:
             region_name="ap-south-2",
             ssm_client=_MissingSsm(),
         )
+
+
+async def test_circular_compliance_report_and_maker_checker_workflow(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_s3: dict[str, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del mock_s3
+    team_id = "org_mc_bank"
+    analyst_headers = {
+        "Authorization": f"Bearer mock-token-maker_1|{team_id}|org:analyst"
+    }
+    reviewer_headers = {
+        "Authorization": f"Bearer mock-token-checker_1|{team_id}|org:reviewer"
+    }
+    same_user_reviewer_headers = {
+        "Authorization": f"Bearer mock-token-maker_1|{team_id}|org:reviewer"
+    }
+
+    upload_resp = await client.post(
+        f"{API}/files/upload-url",
+        headers=analyst_headers,
+        json={"filename": "rbi-upi.pdf", "mime_type": "application/pdf"},
+    )
+    assert upload_resp.status_code == 201
+    file_id = upload_resp.json()["file_id"]
+
+    circular_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={
+            "title": "UPI New Payee Cap",
+            "regulator": "RBI",
+            "file_id": file_id,
+            "repository_ids": [],
+        },
+    )
+    assert circular_resp.status_code == 201
+    circular_id = circular_resp.json()["id"]
+
+    report_key = f"{team_id}/{circular_id}/compliance_report.json"
+    s3_store: dict[str, bytes] = {}
+
+    async def _fake_download(object_key: str, _scope: object) -> bytes | None:
+        return s3_store.get(object_key)
+
+    async def _fake_upload(
+        file_stream: bytes,
+        object_key: str,
+        _scope: object,
+        mime_type: str | None = None,
+    ) -> str:
+        del mime_type
+        s3_store[object_key] = file_stream
+        return f"https://s3.example.com/reports/{object_key}"
+
+    monkeypatch.setattr(storage_ops, "download", _fake_download)
+    monkeypatch.setattr(storage_ops, "upload", _fake_upload)
+
+    empty_report = await client.get(
+        f"{API}/circulars/{circular_id}/report",
+        headers=analyst_headers,
+    )
+    assert empty_report.status_code == 200
+    assert empty_report.json()["report_available"] is False
+
+    s3_store[report_key] = json.dumps(
+        {
+            "circular_id": circular_id,
+            "team_id": team_id,
+            "change_scope": "maker_checker_db",
+            "summary": "Reduce UPI cool-off cap to 25,000 INR.",
+            "impact_analysis": "Affects payments-gateway limits table.",
+            "change_overview": "Prepared 1 Maker-Checker parameter proposal.",
+            "clause_references": ["4.1"],
+            "obligation_mappings": [
+                {
+                    "clause_id": "4.1",
+                    "bank_policy_ref": "UPI-301",
+                    "mcp_source": "payments__get_policy_detail",
+                    "current_rule_summary": "50,000 INR",
+                    "required_change": "25,000 INR",
+                }
+            ],
+            "parameter_proposals": [
+                {
+                    "proposal_id": "prop-1-UPI-301-UPI_NEW_PAYEE_CAP_INR",
+                    "clause_id": "4.1",
+                    "bank_policy_ref": "UPI-301",
+                    "policy_id": "UPI-301",
+                    "service_or_table": "beneficiary_transfer_limits.max_amount_inr",
+                    "parameter_key": "UPI_NEW_PAYEE_CAP_INR",
+                    "current_value": "50000",
+                    "proposed_value": "25000",
+                    "unit": "INR",
+                    "rationale": "Matches RBI Clause 4.1 cap.",
+                }
+            ],
+            "parameter_changes": [],
+        }
+    ).encode("utf-8")
+
+    # Simulate workflow moving circular into awaiting_review status (0 PRs)
+    await db_session.execute(
+        sa_update(RegulatoryCircular)
+        .where(col(RegulatoryCircular.id) == UUID(circular_id))
+        .values(status=CircularStatus.AWAITING_REVIEW)
+    )
+    await db_session.commit()
+
+    circular_obj = (
+        await client.get(f"{API}/circulars/{circular_id}", headers=analyst_headers)
+    ).json()
+    assert circular_obj["id"] == circular_id
+    assert circular_obj["status"] == "awaiting_review"
+
+    fetched = await client.get(
+        f"{API}/circulars/{circular_id}/report",
+        headers=analyst_headers,
+    )
+    assert fetched.status_code == 200
+    body = fetched.json()
+    assert body["report_available"] is True
+    assert body["change_scope"] == "maker_checker_db"
+    assert len(body["parameter_proposals"]) == 1
+    prop_id = body["parameter_proposals"][0]["proposal_id"]
+    assert body["parameter_proposals"][0]["status"] == "pending_maker"
+
+    # Maker submits with updated proposed value
+    submitted = await client.post(
+        f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/submit",
+        headers=analyst_headers,
+        json={
+            "proposed_value": "25000",
+            "note": "Verified against RBI master circular",
+        },
+    )
+    assert submitted.status_code == 200
+    assert submitted.json()["status"] == "pending_checker"
+    assert submitted.json()["maker_user_id"] == "maker_1"
+
+    # Same user as non-admin reviewer cannot approve own Maker submission
+    self_approve = await client.post(
+        f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/decide",
+        headers=same_user_reviewer_headers,
+        json={"decision": "approve", "note": "Self-check"},
+    )
+    assert self_approve.status_code == 403
+
+    # Different reviewer approves
+    approved = await client.post(
+        f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/decide",
+        headers=reviewer_headers,
+        json={"decision": "approve", "note": "Approved for DB update"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["checker_user_id"] == "checker_1"
+
+    # Maker/Analyst marks proposal applied
+    applied = await client.post(
+        f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/apply",
+        headers=analyst_headers,
+        json={"note": "Updated in core DB"},
+    )
+    assert applied.status_code == 200
+    assert applied.json()["status"] == "applied"
+
+    completed_circular = (
+        await client.get(f"{API}/circulars/{circular_id}", headers=analyst_headers)
+    ).json()
+    assert completed_circular["status"] == "merged"
