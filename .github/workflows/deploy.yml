@@ -1,0 +1,127 @@
+name: Deploy Backend to EC2
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      skip_migrations:
+        description: "Skip Alembic database migrations"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-circulex-backend-prod
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-2' }}
+  EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID || 'i-0333fd079f9226ecb' }}
+
+jobs:
+  deploy:
+    name: Deploy to circulex-backend-prod via SSM
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      !(
+        contains(github.event.head_commit.message || '', '[skip-deploy]') ||
+        contains(github.event.head_commit.message || '', '[no-deploy]')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify SSM instance is online
+        run: |
+          STATUS=$(aws ssm describe-instance-information \
+            --region "$AWS_REGION" \
+            --filters "Key=InstanceIds,Values=$EC2_INSTANCE_ID" \
+            --query "InstanceInformationList[0].PingStatus" \
+            --output text)
+          echo "Instance $EC2_INSTANCE_ID SSM PingStatus: $STATUS"
+          if [ "$STATUS" != "Online" ]; then
+            echo "::error::Instance $EC2_INSTANCE_ID is not online in SSM (status: $STATUS)"
+            exit 1
+          fi
+
+      - name: Trigger deployment via AWS SSM
+        id: ssm
+        env:
+          SKIP_MIGRATIONS: ${{ (inputs.skip_migrations == true || contains(github.event.head_commit.message || '', '[skip-migration]')) && 'true' || 'false' }}
+        run: |
+          jq -Rs \
+            --arg skip "$SKIP_MIGRATIONS" \
+            --arg region "$AWS_REGION" \
+            '(["#!/usr/bin/env bash", ("export SKIP_MIGRATIONS=" + $skip), ("export AWS_REGION=" + $region)] + (gsub("\r\n"; "\n") | split("\n") | .[1:])) | {commands: .}' \
+            scripts/deploy.sh > /tmp/ssm-params.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "GitHub Actions deploy (${GITHUB_SHA::7})" \
+            --parameters file:///tmp/ssm-params.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+          echo "Sent SSM command: $COMMAND_ID"
+
+      - name: Wait for SSM deployment and print output
+        env:
+          COMMAND_ID: ${{ steps.ssm.outputs.command_id }}
+        run: |
+          DEADLINE=$(( $(date +%s) + 180 ))
+          STATUS="Pending"
+          INVOCATION=""
+
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            sleep 2
+            if INVOCATION=$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --output json 2>/dev/null); then
+              STATUS=$(echo "$INVOCATION" | jq -r '.Status')
+              case "$STATUS" in
+                Success|Failed|TimedOut|Cancelled|DeliveryTimedOut|Undeliverable|Terminated)
+                  break
+                  ;;
+              esac
+            fi
+          done
+
+          if [ -z "$INVOCATION" ]; then
+            echo "::error::Timed out waiting for SSM command $COMMAND_ID"
+            exit 1
+          fi
+
+          STDOUT=$(echo "$INVOCATION" | jq -r '.StandardOutputContent // ""')
+          STDERR=$(echo "$INVOCATION" | jq -r '.StandardErrorContent // ""')
+          RESPONSE_CODE=$(echo "$INVOCATION" | jq -r '.ResponseCode // 1')
+
+          if [ -n "$STDOUT" ]; then
+            echo "$STDOUT"
+          fi
+          if [ -n "$STDERR" ]; then
+            echo "--- stderr ---"
+            echo "$STDERR"
+          fi
+
+          if [ "$STATUS" != "Success" ] || [ "$RESPONSE_CODE" != "0" ]; then
+            echo "::error::Deployment failed (SSM Status=$STATUS, ExitCode=$RESPONSE_CODE)"
+            exit 1
+          fi
