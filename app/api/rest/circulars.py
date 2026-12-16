@@ -138,6 +138,21 @@ async def retry_circular(
     return CircularRead.model_validate(circular)
 
 
+@router.post("/{circular_id}/terminate", response_model=CircularRead)
+async def terminate_circular(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(require_team_analyst)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> CircularRead:
+    """Terminates the running Temporal workflow and EC2 sandbox for an active circular."""
+    circular = await circular_service.terminate_circular(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    return CircularRead.model_validate(circular)
+
+
 @router.delete("/{circular_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_circular(
     circular_id: UUID,

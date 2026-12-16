@@ -387,3 +387,75 @@ async def test_workflow_skips_closed_pr_feedback_and_avoids_stop_start_thrashing
             ),
         )
         assert await handle.result() == "merged"
+
+
+async def test_workflow_terminate_sandbox_cancels_running_pipeline_and_terminates_ec2() -> (
+    None
+):
+    wf_input, _ = _two_repo_workflow_input(circular_id="circ-cancel-pipeline")
+    pipeline_started = asyncio.Event()
+    status_updates: list[str] = []
+    terminate_calls = 0
+
+    @activity.defn(name="update_circular_status")
+    async def mock_update_status(payload: UpdateCircularStatusInput) -> None:
+        status_updates.append(payload.status)
+
+    @activity.defn(name="provision_sandbox_ec2")
+    async def mock_provision(payload: ProvisionSandboxInput) -> ProvisionSandboxResult:
+        return ProvisionSandboxResult(
+            instance_id="i-cancel123",
+            instance_type=payload.instance_type,
+            ami_id="ami-test",
+            region="us-east-1",
+        )
+
+    @activity.defn(name="wait_for_ec2_running")
+    async def mock_wait_running(instance_id: str, circular_id: str) -> str:
+        return "running"
+
+    @activity.defn(name="run_compliance_pipeline")
+    async def mock_pipeline(
+        payload: RunCompliancePipelineInput,
+    ) -> list[PullRequestResult]:
+        pipeline_started.set()
+        while True:
+            activity.heartbeat("working")
+            await asyncio.sleep(0.05)
+
+    @activity.defn(name="terminate_sandbox_ec2")
+    async def mock_terminate(instance_id: str, circular_id: str) -> None:
+        nonlocal terminate_calls
+        terminate_calls += 1
+
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="control-queue",
+            workflows=[CircularImplementationWorkflow],
+            activities=[
+                mock_update_status,
+                mock_provision,
+                mock_wait_running,
+                mock_terminate,
+            ],
+        ),
+        Worker(
+            env.client,
+            task_queue=wf_input.sandbox_task_queue,
+            activities=[mock_pipeline],
+        ),
+    ):
+        handle = await env.client.start_workflow(
+            CircularImplementationWorkflow.run,
+            wf_input,
+            id="wf-cancel-pipeline",
+            task_queue="control-queue",
+        )
+        await asyncio.wait_for(pipeline_started.wait(), timeout=5.0)
+        await handle.signal(CircularImplementationWorkflow.terminate_sandbox)
+        result = await handle.result()
+        assert result == "failed"
+        assert terminate_calls == 1
+        assert status_updates[-1] == "failed"

@@ -245,6 +245,66 @@ async def retry_circular(
     return loaded
 
 
+async def _signal_workflow_termination(workflow_id: str) -> bool:
+    """Signals Temporal to terminate a running circular workflow.
+
+    Returns True if the signal was delivered, False if the workflow was already gone.
+    """
+    try:
+        await temporal_provider.signal_terminate_sandbox(workflow_id)
+        return True
+    except Exception as exc:
+        if isinstance(exc, RPCError) and exc.status == RPCStatusCode.NOT_FOUND:
+            logger.info(
+                "Temporal workflow %s already completed before termination",
+                workflow_id,
+            )
+            return False
+        logger.exception(
+            "Failed to signal termination for workflow %s",
+            workflow_id,
+        )
+        raise DependencyUnavailable(
+            "Workflow orchestration service is temporarily unavailable.",
+            code=ErrorCode.WORKFLOW_UNAVAILABLE,
+        ) from exc
+
+
+async def terminate_circular(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> RegulatoryCircular:
+    """Signals the active Temporal workflow for a circular to terminate."""
+    circular = await _load_circular_with_repositories(db, circular_id, team_id)
+    if circular is None:
+        raise CircularNotFound(str(circular_id))
+
+    if (
+        not circular.temporal_workflow_id
+        or circular.status not in _ACTIVE_CIRCULAR_STATUSES
+    ):
+        raise ConflictError(
+            "Only active circulars can be terminated.",
+            context={"circular_id": str(circular_id), "status": str(circular.status)},
+        )
+
+    signaled = await _signal_workflow_termination(circular.temporal_workflow_id)
+    if not signaled and circular.status in (
+        CircularStatus.QUEUED,
+        CircularStatus.PROCESSING,
+    ):
+        circular.status = CircularStatus.FAILED
+        circular.updated_at = datetime.now(UTC)
+        db.add(circular)
+        await db.flush()
+
+    loaded = await _load_circular_with_repositories(db, circular.id, team_id)
+    assert loaded is not None
+    return loaded
+
+
 async def delete_circular(
     db: AsyncSession,
     *,
@@ -263,25 +323,7 @@ async def delete_circular(
         raise CircularNotFound(str(circular_id))
 
     if circular.temporal_workflow_id and circular.status in _ACTIVE_CIRCULAR_STATUSES:
-        try:
-            await temporal_provider.signal_terminate_sandbox(
-                circular.temporal_workflow_id
-            )
-        except Exception as exc:
-            if isinstance(exc, RPCError) and exc.status == RPCStatusCode.NOT_FOUND:
-                logger.info(
-                    "Temporal workflow %s already completed before circular deletion",
-                    circular.temporal_workflow_id,
-                )
-            else:
-                logger.exception(
-                    "Failed to signal termination for workflow %s",
-                    circular.temporal_workflow_id,
-                )
-                raise DependencyUnavailable(
-                    "Workflow orchestration service is temporarily unavailable.",
-                    code=ErrorCode.WORKFLOW_UNAVAILABLE,
-                ) from exc
+        await _signal_workflow_termination(circular.temporal_workflow_id)
 
     await db.execute(
         sa_delete(SandboxInstance).where(

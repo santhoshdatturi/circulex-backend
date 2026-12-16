@@ -1,5 +1,8 @@
+import asyncio
 from collections import deque
+from collections.abc import Coroutine
 from datetime import timedelta
+from typing import Any, TypeVar
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -21,6 +24,9 @@ with workflow.unsafe.imports_passed_through():
         UpdateCircularStatusInput,
         derive_circular_status_from_prs,
     )
+
+
+T = TypeVar("T")
 
 
 def _resolve_repo_full_name(
@@ -54,6 +60,7 @@ class CircularImplementationWorkflow:
         self._pending_feedback: deque[PrReviewFeedbackSignal] = deque()
         self._repo_prs: dict[str, RepoPrState] = {}
         self._terminate_requested: bool = False
+        self._active_phase_task: asyncio.Task[Any] | None = None
 
     @workflow.signal
     def pr_review_feedback(self, signal: PrReviewFeedbackSignal) -> None:
@@ -69,6 +76,19 @@ class CircularImplementationWorkflow:
     @workflow.signal
     def terminate_sandbox(self) -> None:
         self._terminate_requested = True
+        if self._active_phase_task is not None and not self._active_phase_task.done():
+            self._active_phase_task.cancel()
+
+    async def _execute_cancellable(self, coro: Coroutine[Any, Any, T]) -> T:
+        if self._terminate_requested:
+            raise asyncio.CancelledError("Workflow termination requested")
+        task = asyncio.create_task(coro)
+        self._active_phase_task = task
+        try:
+            return await task
+        finally:
+            if self._active_phase_task is task:
+                self._active_phase_task = None
 
     @workflow.query
     def open_pr_repositories(self) -> list[str]:
@@ -252,45 +272,53 @@ class CircularImplementationWorkflow:
         try:
             await self._update_status(payload.circular_id, "processing", default_retry)
 
-            sandbox_info = await workflow.execute_activity(
-                "provision_sandbox_ec2",
-                ProvisionSandboxInput(
-                    circular_id=payload.circular_id,
-                    team_id=payload.team_id,
-                    s3_object_key=payload.s3_object_key,
-                    sandbox_task_queue=payload.sandbox_task_queue,
-                    instance_type=payload.instance_type,
-                    sandbox_api_jwt=payload.sandbox_api_jwt,
-                ),
-                result_type=ProvisionSandboxResult,
-                start_to_close_timeout=timedelta(minutes=2),
-                retry_policy=default_retry,
+            sandbox_info = await self._execute_cancellable(
+                workflow.execute_activity(
+                    "provision_sandbox_ec2",
+                    ProvisionSandboxInput(
+                        circular_id=payload.circular_id,
+                        team_id=payload.team_id,
+                        s3_object_key=payload.s3_object_key,
+                        sandbox_task_queue=payload.sandbox_task_queue,
+                        instance_type=payload.instance_type,
+                        sandbox_api_jwt=payload.sandbox_api_jwt,
+                    ),
+                    result_type=ProvisionSandboxResult,
+                    start_to_close_timeout=timedelta(minutes=2),
+                    retry_policy=default_retry,
+                )
             )
 
-            await workflow.execute_activity(
-                "wait_for_ec2_running",
-                args=[sandbox_info.instance_id, payload.circular_id],
-                start_to_close_timeout=timedelta(seconds=payload.boot_timeout_seconds),
-                heartbeat_timeout=timedelta(seconds=30),
-                retry_policy=default_retry,
+            await self._execute_cancellable(
+                workflow.execute_activity(
+                    "wait_for_ec2_running",
+                    args=[sandbox_info.instance_id, payload.circular_id],
+                    start_to_close_timeout=timedelta(
+                        seconds=payload.boot_timeout_seconds
+                    ),
+                    heartbeat_timeout=timedelta(seconds=30),
+                    retry_policy=default_retry,
+                )
             )
 
             # Dispatched to circulex-agent-runtime polling `sandbox_task_queue`
-            pr_results: list[PullRequestResult] = await workflow.execute_activity(
-                "run_compliance_pipeline",
-                RunCompliancePipelineInput(
-                    circular_id=payload.circular_id,
-                    s3_object_key=payload.s3_object_key,
-                    repositories=payload.repositories,
-                ),
-                result_type=list[PullRequestResult],
-                task_queue=payload.sandbox_task_queue,
-                schedule_to_start_timeout=timedelta(
-                    seconds=payload.boot_timeout_seconds
-                ),
-                start_to_close_timeout=timedelta(hours=2),
-                heartbeat_timeout=timedelta(minutes=2),
-                retry_policy=RetryPolicy(maximum_attempts=2),
+            pr_results: list[PullRequestResult] = await self._execute_cancellable(
+                workflow.execute_activity(
+                    "run_compliance_pipeline",
+                    RunCompliancePipelineInput(
+                        circular_id=payload.circular_id,
+                        s3_object_key=payload.s3_object_key,
+                        repositories=payload.repositories,
+                    ),
+                    result_type=list[PullRequestResult],
+                    task_queue=payload.sandbox_task_queue,
+                    schedule_to_start_timeout=timedelta(
+                        seconds=payload.boot_timeout_seconds
+                    ),
+                    start_to_close_timeout=timedelta(hours=2),
+                    heartbeat_timeout=timedelta(minutes=2),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
             )
 
             if pr_results:
@@ -322,7 +350,15 @@ class CircularImplementationWorkflow:
             )
             return final_status
 
+        except asyncio.CancelledError:
+            if not self._terminate_requested:
+                raise
+            final_status = "failed"
+            return final_status
         except Exception as exc:
+            if self._terminate_requested:
+                final_status = "failed"
+                return final_status
             error_message = str(exc)
             raise
         finally:
