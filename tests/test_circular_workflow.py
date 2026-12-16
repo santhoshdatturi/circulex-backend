@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from temporalio import activity
+from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -32,6 +33,9 @@ class _WorkflowHarness:
     events: list[str] = field(default_factory=list)
     status_updates: list[str] = field(default_factory=list)
     applied_feedback: list[ApplyPrFeedbackInput] = field(default_factory=list)
+    feedback_attempts: int = 0
+    feedback_started_event: asyncio.Event = field(default_factory=asyncio.Event)
+    feedback_cancelled: int = 0
     stopped_event: asyncio.Event = field(default_factory=asyncio.Event)
     terminate_calls: int = 0
 
@@ -52,6 +56,8 @@ async def _run_with_workers(
     pr_results: list[PullRequestResult],
     *,
     workflow_id: str,
+    fail_feedback: bool = False,
+    block_feedback: bool = False,
 ) -> AsyncGenerator[tuple[WorkflowEnvironment, Any, _WorkflowHarness]]:
     """Starts a time-skipping Temporal env, workers, and CircularImplementationWorkflow."""
     harness = _WorkflowHarness()
@@ -102,9 +108,21 @@ async def _run_with_workers(
 
     @activity.defn(name="apply_pr_feedback")
     async def mock_apply_pr_feedback(payload: ApplyPrFeedbackInput) -> None:
+        harness.feedback_attempts += 1
+        harness.feedback_started_event.set()
         harness.events.append(
             f"feedback:{payload.repository_full_name}#{payload.pr_number}"
         )
+        if block_feedback:
+            try:
+                while True:
+                    activity.heartbeat("working")
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                harness.feedback_cancelled += 1
+                raise
+        if fail_feedback:
+            raise RuntimeError("Verification failed after applying PR feedback")
         harness.applied_feedback.append(payload)
 
     @activity.defn(name="terminate_sandbox_ec2")
@@ -138,6 +156,7 @@ async def _run_with_workers(
             env.client,
             task_queue=wf_input.sandbox_task_queue,
             activities=sandbox_activities,
+            max_heartbeat_throttle_interval=timedelta(seconds=0.05),
         ),
     ):
         handle = await env.client.start_workflow(
@@ -387,3 +406,120 @@ async def test_workflow_skips_closed_pr_feedback_and_avoids_stop_start_thrashing
             ),
         )
         assert await handle.result() == "merged"
+
+
+async def test_workflow_apply_pr_feedback_respects_retry_limit() -> None:
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-fb-retry")
+    async with _run_with_workers(
+        wf_input,
+        pr_results,
+        workflow_id="wf-fb-retry",
+        fail_feedback=True,
+    ) as (_env, handle, harness):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                reviewer="rev",
+                state="changes_requested",
+                body="Make the tests more robust",
+            ),
+        )
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+
+        assert harness.feedback_attempts == 2
+        assert harness.terminate_calls == 1
+        assert harness.status_updates[-1] == "failed"
+
+
+async def test_workflow_cancels_in_flight_apply_pr_feedback_when_pr_closes() -> None:
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-fb-cancel")
+    async with _run_with_workers(
+        wf_input,
+        pr_results,
+        workflow_id="wf-fb-cancel",
+        block_feedback=True,
+    ) as (_env, handle, harness):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                reviewer="rev",
+                state="changes_requested",
+                body="Make the tests more robust",
+            ),
+        )
+        await asyncio.wait_for(harness.feedback_started_event.wait(), timeout=10)
+
+        # Closing both PRs while apply_pr_feedback is still running cancels it and completes cleanly
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b", pr_number=20, merged=True
+            ),
+        )
+        result = await asyncio.wait_for(handle.result(), timeout=10)
+        assert result == "merged"
+        assert harness.feedback_cancelled == 1
+        assert harness.terminate_calls == 1
+        assert harness.status_updates[-1] == "merged"
+
+
+async def test_workflow_cancels_single_closed_pr_feedback_while_other_pr_stays_open() -> (
+    None
+):
+    wf_input, pr_results = _two_repo_workflow_input(
+        circular_id="circ-fb-partial-cancel"
+    )
+    async with _run_with_workers(
+        wf_input,
+        pr_results,
+        workflow_id="wf-fb-partial-cancel",
+        block_feedback=True,
+    ) as (_env, handle, harness):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                reviewer="rev",
+                state="changes_requested",
+                body="Fix repo-a",
+            ),
+        )
+        await asyncio.wait_for(harness.feedback_started_event.wait(), timeout=10)
+
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+
+        async def _repo_a_merged_and_cancelled() -> bool:
+            open_repos = await handle.query(
+                CircularImplementationWorkflow.open_pr_repositories
+            )
+            return open_repos == ["org/repo-b"] and harness.feedback_cancelled == 1
+
+        await _wait_until(_repo_a_merged_and_cancelled)
+        assert harness.terminate_calls == 0
+
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b", pr_number=20, merged=True
+            ),
+        )
+        result = await asyncio.wait_for(handle.result(), timeout=10)
+        assert result == "merged"
+        assert harness.terminate_calls == 1

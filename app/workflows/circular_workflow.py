@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError, CancelledError, is_cancelled_exception
 
 with workflow.unsafe.imports_passed_through():
     from app.workflows.contracts import (
@@ -148,6 +149,47 @@ class CircularImplementationWorkflow:
             retry_policy=retry_policy,
         )
 
+    async def _run_pr_feedback_activity(
+        self,
+        payload: CircularWorkflowInput,
+        feedback: PrReviewFeedbackSignal,
+    ) -> None:
+        """
+        Runs `apply_pr_feedback` and cancels it promptly if the target PR closes
+        or sandbox termination is requested while the activity (or its retry) is in flight.
+        """
+        activity_handle = workflow.start_activity(
+            "apply_pr_feedback",
+            ApplyPrFeedbackInput(
+                circular_id=payload.circular_id,
+                team_id=payload.team_id,
+                repository_full_name=feedback.repository_full_name,
+                pr_number=feedback.pr_number,
+                feedback=feedback.body,
+            ),
+            task_queue=payload.sandbox_task_queue,
+            schedule_to_start_timeout=timedelta(seconds=payload.boot_timeout_seconds),
+            start_to_close_timeout=timedelta(hours=1),
+            heartbeat_timeout=timedelta(minutes=2),
+            retry_policy=RetryPolicy(maximum_attempts=2),
+            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+        )
+
+        def _should_abort() -> bool:
+            return (
+                not self._is_feedback_for_open_pr(feedback) or self._terminate_requested
+            )
+
+        await workflow.wait_condition(lambda: activity_handle.done() or _should_abort())
+        if not activity_handle.done():
+            activity_handle.cancel()
+        try:
+            await activity_handle
+        except (ActivityError, CancelledError) as exc:
+            if is_cancelled_exception(exc) and _should_abort():
+                return
+            raise
+
     async def _wait_for_pr_review_cycle(
         self,
         payload: CircularWorkflowInput,
@@ -219,22 +261,7 @@ class CircularImplementationWorkflow:
                 if not self._is_feedback_for_open_pr(feedback):
                     continue
 
-            await workflow.execute_activity(
-                "apply_pr_feedback",
-                ApplyPrFeedbackInput(
-                    circular_id=payload.circular_id,
-                    team_id=payload.team_id,
-                    repository_full_name=feedback.repository_full_name,
-                    pr_number=feedback.pr_number,
-                    feedback=feedback.body,
-                ),
-                task_queue=payload.sandbox_task_queue,
-                schedule_to_start_timeout=timedelta(
-                    seconds=payload.boot_timeout_seconds
-                ),
-                start_to_close_timeout=timedelta(hours=1),
-                heartbeat_timeout=timedelta(minutes=2),
-            )
+            await self._run_pr_feedback_activity(payload, feedback)
 
         return derive_circular_status_from_prs(self._pr_statuses(), timed_out=timed_out)
 
