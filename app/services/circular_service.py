@@ -41,6 +41,7 @@ _ACTIVE_CIRCULAR_STATUSES = (
     CircularStatus.QUEUED,
     CircularStatus.PROCESSING,
     CircularStatus.PR_OPEN,
+    CircularStatus.PARTIALLY_MERGED,
 )
 
 

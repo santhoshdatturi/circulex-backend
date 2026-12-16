@@ -1,3 +1,5 @@
+import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -8,6 +10,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
+from temporalio.service import RPCError, RPCStatusCode
 
 from app.core.config import settings
 from app.core.errors import (
@@ -24,6 +27,7 @@ from app.infrastructure.providers import temporal as temporal_provider
 from app.models.circular import (
     CircularRepository,
     CircularRepositoryStatus,
+    CircularStatus,
     RegulatoryCircular,
 )
 from app.models.github import (
@@ -33,7 +37,13 @@ from app.models.github import (
     GitHubInstallationCallbackRequest,
 )
 from app.services import auth_service
-from app.workflows.contracts import PrClosedSignal, PrReviewFeedbackSignal
+from app.workflows.contracts import (
+    PrClosedSignal,
+    PrReviewFeedbackSignal,
+    derive_circular_status_from_prs,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def build_install_url(team_id: str, user_id: str) -> str:
@@ -396,6 +406,64 @@ async def handle_github_webhook(
     return f"{event_name}:{action}" if action else event_name
 
 
+async def _sync_circular_status_after_pr_close(
+    db: AsyncSession, circular: RegulatoryCircular
+) -> None:
+    """Recomputes circular status from DB repository PR states when no workflow is active."""
+    if circular.status not in (
+        CircularStatus.PR_OPEN,
+        CircularStatus.PARTIALLY_MERGED,
+        CircularStatus.TIMED_OUT,
+    ):
+        return
+
+    pr_statuses = list(
+        (
+            await db.execute(
+                select(col(CircularRepository.status)).where(
+                    col(CircularRepository.circular_id) == circular.id,
+                    col(CircularRepository.pr_number).is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not pr_statuses:
+        return
+
+    new_status = CircularStatus(derive_circular_status_from_prs(pr_statuses))
+    if new_status == CircularStatus.PR_OPEN or new_status == circular.status:
+        return
+
+    circular.status = new_status
+    circular.updated_at = datetime.now(UTC)
+    db.add(circular)
+    await db.flush()
+
+
+async def _try_signal_workflow(
+    signal_fn: Callable[[str, Any], Awaitable[None]],
+    workflow_id: str,
+    signal_payload: Any,
+    *,
+    context: str,
+) -> bool:
+    """Delivers a Temporal workflow signal, returning False if the workflow already ended."""
+    try:
+        await signal_fn(workflow_id, signal_payload)
+        return True
+    except RPCError as exc:
+        if exc.status != RPCStatusCode.NOT_FOUND:
+            raise
+        logger.info(
+            "Temporal workflow %s already completed before %s",
+            workflow_id,
+            context,
+        )
+        return False
+
+
 async def _handle_pull_request_webhook(
     db: AsyncSession,
     *,
@@ -443,20 +511,26 @@ async def _handle_pull_request_webhook(
         link.status = (
             CircularRepositoryStatus.MERGED
             if merged
-            else CircularRepositoryStatus.FAILED
+            else CircularRepositoryStatus.CLOSED
         )
         link.updated_at = datetime.now(UTC)
         db.add(link)
         await db.flush()
-        if workflow_id:
-            await temporal_provider.signal_pr_closed(
+        signaled = bool(
+            workflow_id
+            and await _try_signal_workflow(
+                temporal_provider.signal_pr_closed,
                 workflow_id,
                 PrClosedSignal(
                     repository_full_name=repo_full_name,
                     pr_number=int(pr_number),
                     merged=merged,
                 ),
+                context=f"PR close {repo_full_name}#{pr_number}",
             )
+        )
+        if not signaled:
+            await _sync_circular_status_after_pr_close(db, circular)
 
     elif event_name == "pull_request_review" and action == "submitted":
         review = event.get("review")
@@ -466,7 +540,8 @@ async def _handle_pull_request_webhook(
         body = str(review.get("body") or "").strip()
         reviewer = str((review.get("user") or {}).get("login") or "reviewer")
         if workflow_id and state in ("changes_requested", "commented") and body:
-            await temporal_provider.signal_pr_review_feedback(
+            await _try_signal_workflow(
+                temporal_provider.signal_pr_review_feedback,
                 workflow_id,
                 PrReviewFeedbackSignal(
                     repository_full_name=repo_full_name,
@@ -475,4 +550,5 @@ async def _handle_pull_request_webhook(
                     state=state,
                     body=body,
                 ),
+                context=f"PR review {repo_full_name}#{pr_number}",
             )

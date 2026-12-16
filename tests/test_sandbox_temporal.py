@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
+from temporalio.service import RPCError, RPCStatusCode
 
 from app.api.rest import webhooks as webhooks_router
 from app.core.config import settings
@@ -32,7 +33,7 @@ from app.models.circular import (
     RegulatoryCircular,
 )
 from app.models.file import StoredFile
-from app.models.github import ConnectedRepository
+from app.models.github import ConnectedRepository, GitHubInstallation
 from app.models.mcp import McpAuthType, McpServer, McpTransport
 from app.models.sandbox import SandboxInstance, SandboxStatus
 from app.workflows import activities as wf_activities
@@ -755,3 +756,141 @@ async def test_sandbox_mcp_servers_endpoint_returns_active_team_servers(
         headers={"Authorization": f"Bearer {sandbox_jwt}"},
     )
     assert term_resp.status_code == 403
+
+
+async def test_github_webhook_unmerged_close_and_completed_workflow_handling(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_s3: dict[str, AsyncMock],
+    mock_github: dict[str, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        temporal_provider,
+        "start_circular_workflow",
+        AsyncMock(return_value="circular-wf-multi-hook"),
+    )
+    _headers, repo_id_1, circular_data = await _setup_repo_and_create_circular(
+        client,
+        user_id="clerk_user_multi_hook",
+        team_id="org_team_multi_hook",
+        title="Multi-repo Webhook Circular",
+        filename="multi-hook.pdf",
+    )
+    circular_id = str(circular_data["id"])
+
+    repo_1 = (
+        await db_session.execute(
+            select(ConnectedRepository).where(
+                col(ConnectedRepository.id) == UUID(repo_id_1)
+            )
+        )
+    ).scalar_one()
+    inst = (
+        await db_session.execute(
+            select(GitHubInstallation).where(
+                col(GitHubInstallation.id) == repo_1.installation_id
+            )
+        )
+    ).scalar_one()
+
+    # Add a second repository linked to the same circular
+    repo_2 = ConnectedRepository(
+        github_repo_id=223344,
+        full_name="global-finbank/ledger-service",
+        default_branch="main",
+        private=True,
+        team_id="org_team_multi_hook",
+        installation_id=inst.id,
+        connected_by_id="clerk_user_multi_hook",
+    )
+    db_session.add(repo_2)
+    await db_session.flush()
+    link_2 = CircularRepository(
+        team_id="org_team_multi_hook",
+        circular_id=UUID(circular_id),
+        repository_id=repo_2.id,
+        pr_number=102,
+        status=CircularRepositoryStatus.PR_OPEN,
+    )
+    db_session.add(link_2)
+    await db_session.execute(
+        sa_update(CircularRepository)
+        .where(
+            col(CircularRepository.circular_id) == UUID(circular_id),
+            col(CircularRepository.repository_id) == UUID(repo_id_1),
+        )
+        .values(pr_number=101, status=CircularRepositoryStatus.PR_OPEN)
+    )
+    await db_session.execute(
+        sa_update(RegulatoryCircular)
+        .where(col(RegulatoryCircular.id) == UUID(circular_id))
+        .values(status=CircularStatus.PR_OPEN)
+    )
+    await db_session.commit()
+
+    monkeypatch.setattr(
+        webhooks_router,
+        "verify_github_webhook",
+        lambda body, _sig: json.loads(body),
+    )
+
+    # 1. Unmerged PR close while workflow is running -> sets repo status CLOSED (not FAILED)
+    signal_closed_mock = AsyncMock()
+    monkeypatch.setattr(temporal_provider, "signal_pr_closed", signal_closed_mock)
+    resp_1 = await client.post(
+        "/v1/webhooks/github",
+        headers={"X-GitHub-Event": "pull_request"},
+        json={
+            "action": "closed",
+            "installation": {"id": 987654},
+            "repository": {
+                "id": repo_1.github_repo_id,
+                "full_name": repo_1.full_name,
+            },
+            "pull_request": {"number": 101, "merged": False},
+        },
+    )
+    assert resp_1.status_code == 200
+    signal_closed_mock.assert_awaited_once()
+    refreshed_link_1 = (
+        await db_session.execute(
+            select(CircularRepository).where(
+                col(CircularRepository.circular_id) == UUID(circular_id),
+                col(CircularRepository.repository_id) == UUID(repo_id_1),
+            )
+        )
+    ).scalar_one()
+    assert refreshed_link_1.status == CircularRepositoryStatus.CLOSED
+
+    # 2. Second PR merges AFTER workflow already completed (RPCStatusCode.NOT_FOUND)
+    # -> webhook succeeds (200) and syncs circular status to PARTIALLY_MERGED
+    monkeypatch.setattr(
+        temporal_provider,
+        "signal_pr_closed",
+        AsyncMock(
+            side_effect=RPCError("workflow not found", RPCStatusCode.NOT_FOUND, b"")
+        ),
+    )
+    resp_2 = await client.post(
+        "/v1/webhooks/github",
+        headers={"X-GitHub-Event": "pull_request"},
+        json={
+            "action": "closed",
+            "installation": {"id": 987654},
+            "repository": {
+                "id": repo_2.github_repo_id,
+                "full_name": repo_2.full_name,
+            },
+            "pull_request": {"number": 102, "merged": True},
+        },
+    )
+    assert resp_2.status_code == 200
+    refreshed_circular = (
+        await db_session.execute(
+            select(RegulatoryCircular).where(
+                col(RegulatoryCircular.id) == UUID(circular_id)
+            )
+        )
+    ).scalar_one()
+    assert refreshed_circular.status == CircularStatus.PARTIALLY_MERGED

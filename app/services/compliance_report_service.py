@@ -372,7 +372,12 @@ async def apply_parameter_proposal(
     if (
         all_applied
         and all_repos_done
-        and circular.status in (CircularStatus.AWAITING_REVIEW, CircularStatus.PR_OPEN)
+        and circular.status
+        in (
+            CircularStatus.AWAITING_REVIEW,
+            CircularStatus.PR_OPEN,
+            CircularStatus.PARTIALLY_MERGED,
+        )
     ):
         circular.status = CircularStatus.MERGED
         circular.updated_at = datetime.now(UTC)

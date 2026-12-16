@@ -1,4 +1,6 @@
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 
 @dataclass
@@ -64,6 +66,38 @@ class PrClosedSignal:
     repository_full_name: str
     pr_number: int
     merged: bool
+
+
+class RepoPrStatus(StrEnum):
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+@dataclass
+class RepoPrState:
+    repository_id: str
+    repository_full_name: str
+    pr_number: int
+    pr_url: str
+    status: RepoPrStatus = RepoPrStatus.OPEN
+
+
+def derive_circular_status_from_prs(
+    statuses: Sequence[str], *, timed_out: bool = False
+) -> str:
+    """Derives the aggregate circular status from per-repository PR statuses."""
+    if timed_out:
+        return "timed_out"
+    if not statuses:
+        return "pr_open"
+    if all(s == RepoPrStatus.MERGED for s in statuses):
+        return "merged"
+    if all(s == RepoPrStatus.CLOSED for s in statuses):
+        return "closed"
+    if any(s == RepoPrStatus.MERGED for s in statuses):
+        return "partially_merged"
+    return "pr_open"
 
 
 @dataclass

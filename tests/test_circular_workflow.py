@@ -1,0 +1,389 @@
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from temporalio import activity
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+from app.workflows.circular_workflow import CircularImplementationWorkflow
+from app.workflows.contracts import (
+    ApplyPrFeedbackInput,
+    CircularWorkflowInput,
+    PrClosedSignal,
+    ProvisionSandboxInput,
+    ProvisionSandboxResult,
+    PrReviewFeedbackSignal,
+    PullRequestResult,
+    RecordCircularPullRequestsInput,
+    RepoPrStatus,
+    RunCompliancePipelineInput,
+    TargetRepositorySpec,
+    UpdateCircularStatusInput,
+)
+
+
+@dataclass
+class _WorkflowHarness:
+    events: list[str] = field(default_factory=list)
+    status_updates: list[str] = field(default_factory=list)
+    applied_feedback: list[ApplyPrFeedbackInput] = field(default_factory=list)
+    stopped_event: asyncio.Event = field(default_factory=asyncio.Event)
+    terminate_calls: int = 0
+
+
+async def _wait_until(
+    predicate: Callable[[], Awaitable[bool]], *, attempts: int = 30
+) -> None:
+    for _ in range(attempts):
+        if await predicate():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("Condition was not satisfied within timeout.")
+
+
+@asynccontextmanager
+async def _run_with_workers(
+    wf_input: CircularWorkflowInput,
+    pr_results: list[PullRequestResult],
+    *,
+    workflow_id: str,
+) -> AsyncGenerator[tuple[WorkflowEnvironment, Any, _WorkflowHarness]]:
+    """Starts a time-skipping Temporal env, workers, and CircularImplementationWorkflow."""
+    harness = _WorkflowHarness()
+
+    @activity.defn(name="update_circular_status")
+    async def mock_update_circular_status(payload: UpdateCircularStatusInput) -> None:
+        harness.events.append(f"status:{payload.status}")
+        harness.status_updates.append(payload.status)
+
+    @activity.defn(name="provision_sandbox_ec2")
+    async def mock_provision_sandbox_ec2(
+        payload: ProvisionSandboxInput,
+    ) -> ProvisionSandboxResult:
+        harness.events.append("provision")
+        return ProvisionSandboxResult(
+            instance_id="i-test123",
+            instance_type=payload.instance_type,
+            ami_id="ami-test",
+            region="us-east-1",
+        )
+
+    @activity.defn(name="wait_for_ec2_running")
+    async def mock_wait_for_ec2_running(instance_id: str, circular_id: str) -> str:
+        harness.events.append("wait_running")
+        return "running"
+
+    @activity.defn(name="run_compliance_pipeline")
+    async def mock_run_compliance_pipeline(
+        payload: RunCompliancePipelineInput,
+    ) -> list[PullRequestResult]:
+        harness.events.append("pipeline")
+        return pr_results
+
+    @activity.defn(name="record_circular_pull_requests")
+    async def mock_record_circular_pull_requests(
+        payload: RecordCircularPullRequestsInput,
+    ) -> None:
+        harness.events.append("record_prs")
+
+    @activity.defn(name="stop_sandbox_ec2")
+    async def mock_stop_sandbox_ec2(instance_id: str, circular_id: str) -> None:
+        harness.events.append("stop_ec2")
+        harness.stopped_event.set()
+
+    @activity.defn(name="start_sandbox_ec2")
+    async def mock_start_sandbox_ec2(instance_id: str, circular_id: str) -> None:
+        harness.events.append("start_ec2")
+
+    @activity.defn(name="apply_pr_feedback")
+    async def mock_apply_pr_feedback(payload: ApplyPrFeedbackInput) -> None:
+        harness.events.append(
+            f"feedback:{payload.repository_full_name}#{payload.pr_number}"
+        )
+        harness.applied_feedback.append(payload)
+
+    @activity.defn(name="terminate_sandbox_ec2")
+    async def mock_terminate_sandbox_ec2(instance_id: str, circular_id: str) -> None:
+        harness.events.append("terminate_ec2")
+        harness.terminate_calls += 1
+
+    control_activities: list[Callable[..., Any]] = [
+        mock_update_circular_status,
+        mock_provision_sandbox_ec2,
+        mock_wait_for_ec2_running,
+        mock_record_circular_pull_requests,
+        mock_stop_sandbox_ec2,
+        mock_start_sandbox_ec2,
+        mock_terminate_sandbox_ec2,
+    ]
+    sandbox_activities: list[Callable[..., Any]] = [
+        mock_run_compliance_pipeline,
+        mock_apply_pr_feedback,
+    ]
+
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="control-queue",
+            workflows=[CircularImplementationWorkflow],
+            activities=control_activities,
+        ),
+        Worker(
+            env.client,
+            task_queue=wf_input.sandbox_task_queue,
+            activities=sandbox_activities,
+        ),
+    ):
+        handle = await env.client.start_workflow(
+            CircularImplementationWorkflow.run,
+            wf_input,
+            id=workflow_id,
+            task_queue="control-queue",
+        )
+        await asyncio.wait_for(harness.stopped_event.wait(), timeout=10)
+        yield env, handle, harness
+
+
+def _two_repo_workflow_input(
+    *, circular_id: str, pr_review_timeout_days: int = 14
+) -> tuple[CircularWorkflowInput, list[PullRequestResult]]:
+    repos = [
+        TargetRepositorySpec(
+            repository_id="11111111-1111-1111-1111-111111111111",
+            github_repo_id=1001,
+            full_name="org/repo-a",
+            default_branch="main",
+            github_installation_id=1,
+        ),
+        TargetRepositorySpec(
+            repository_id="22222222-2222-2222-2222-222222222222",
+            github_repo_id=1002,
+            full_name="org/repo-b",
+            default_branch="main",
+            github_installation_id=1,
+        ),
+    ]
+    pr_results = [
+        PullRequestResult(
+            repository_id="11111111-1111-1111-1111-111111111111",
+            branch_name=f"circulex/{circular_id}",
+            pr_number=10,
+            pr_url="https://github.com/org/repo-a/pull/10",
+        ),
+        PullRequestResult(
+            repository_id="22222222-2222-2222-2222-222222222222",
+            branch_name=f"circulex/{circular_id}",
+            pr_number=20,
+            pr_url="https://github.com/org/repo-b/pull/20",
+        ),
+    ]
+    wf_input = CircularWorkflowInput(
+        circular_id=circular_id,
+        team_id="team-1",
+        s3_object_key="circulars/team-1/c.pdf",
+        sandbox_task_queue=f"sandbox-{circular_id}",
+        repositories=repos,
+        stop_on_pr_wait=True,
+        pr_review_timeout_days=pr_review_timeout_days,
+    )
+    return wf_input, pr_results
+
+
+async def test_workflow_waits_for_all_repos_before_terminating_ec2() -> None:
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-multi-1")
+    async with _run_with_workers(wf_input, pr_results, workflow_id="wf-multi-1") as (
+        _env,
+        handle,
+        harness,
+    ):
+        open_repos = await handle.query(
+            CircularImplementationWorkflow.open_pr_repositories
+        )
+        assert open_repos == ["org/repo-a", "org/repo-b"]
+
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+
+        async def _first_pr_closed() -> bool:
+            return await handle.query(
+                CircularImplementationWorkflow.open_pr_repositories
+            ) == ["org/repo-b"]
+
+        await _wait_until(_first_pr_closed)
+        assert harness.terminate_calls == 0
+        pr_states = await handle.query(CircularImplementationWorkflow.pr_states)
+        assert pr_states["org/repo-a"].status == RepoPrStatus.MERGED
+        assert pr_states["org/repo-b"].status == RepoPrStatus.OPEN
+
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-b",
+                pr_number=20,
+                reviewer="reviewer-1",
+                state="changes_requested",
+                body="Update timeout constant.",
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b", pr_number=20, merged=True
+            ),
+        )
+        result = await handle.result()
+        assert result == "merged"
+        assert harness.terminate_calls == 1
+        assert "partially_merged" in harness.status_updates
+        assert harness.status_updates[-1] == "merged"
+
+
+@pytest.mark.parametrize(
+    ("second_merged", "expected_final"),
+    [
+        (False, "partially_merged"),
+        (None, "closed"),
+    ],
+)
+async def test_workflow_partial_merge_and_all_closed_unmerged_statuses(
+    second_merged: bool | None,
+    expected_final: str,
+) -> None:
+    first_merged = second_merged is not None
+    wf_input, pr_results = _two_repo_workflow_input(
+        circular_id=f"circ-close-{expected_final}"
+    )
+    async with _run_with_workers(
+        wf_input, pr_results, workflow_id=f"wf-{expected_final}"
+    ) as (_env, handle, harness):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                merged=first_merged,
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b",
+                pr_number=20,
+                merged=bool(second_merged),
+            ),
+        )
+        result = await handle.result()
+        assert result == expected_final
+        assert harness.terminate_calls == 1
+        assert harness.status_updates[-1] == expected_final
+
+
+async def test_workflow_review_timeout_sets_timed_out_and_terminates_ec2() -> None:
+    wf_input, pr_results = _two_repo_workflow_input(
+        circular_id="circ-timeout", pr_review_timeout_days=1
+    )
+    async with _run_with_workers(wf_input, pr_results, workflow_id="wf-timeout") as (
+        env,
+        handle,
+        harness,
+    ):
+        await env.sleep(timedelta(days=1, minutes=5))
+        result = await handle.result()
+        assert result == "timed_out"
+        assert harness.terminate_calls == 1
+        assert harness.status_updates[-1] == "timed_out"
+
+
+async def test_workflow_terminate_sandbox_preserves_partial_or_open_status() -> None:
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-term")
+    async with _run_with_workers(wf_input, pr_results, workflow_id="wf-term") as (
+        _env,
+        handle,
+        harness,
+    ):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+        await handle.signal(CircularImplementationWorkflow.terminate_sandbox)
+        result = await handle.result()
+        assert result == "partially_merged"
+        assert harness.terminate_calls == 1
+
+
+async def test_workflow_skips_closed_pr_feedback_and_avoids_stop_start_thrashing() -> (
+    None
+):
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-fb")
+    async with _run_with_workers(wf_input, pr_results, workflow_id="wf-fb") as (
+        _env,
+        handle,
+        harness,
+    ):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                reviewer="rev",
+                state="commented",
+                body="Late comment on closed PR",
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-b",
+                pr_number=20,
+                reviewer="rev",
+                state="changes_requested",
+                body="First fix",
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-b",
+                pr_number=20,
+                reviewer="rev",
+                state="changes_requested",
+                body="Second fix",
+            ),
+        )
+
+        async def _both_applied() -> bool:
+            return len(harness.applied_feedback) == 2
+
+        await _wait_until(_both_applied)
+        assert [f.feedback for f in harness.applied_feedback] == [
+            "First fix",
+            "Second fix",
+        ]
+        # EC2 should start once for the batch of 2 feedbacks without stopping in between
+        assert harness.events.count("start_ec2") == 1
+
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b", pr_number=20, merged=True
+            ),
+        )
+        assert await handle.result() == "merged"

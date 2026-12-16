@@ -20,7 +20,10 @@ class CircularStatus(StrEnum):
     PROCESSING = "processing"
     AWAITING_REVIEW = "awaiting_review"
     PR_OPEN = "pr_open"
+    PARTIALLY_MERGED = "partially_merged"
     MERGED = "merged"
+    CLOSED = "closed"
+    TIMED_OUT = "timed_out"
     FAILED = "failed"
 
 
@@ -29,6 +32,7 @@ class CircularRepositoryStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     PR_OPEN = "pr_open"
     MERGED = "merged"
+    CLOSED = "closed"
     FAILED = "failed"
 
 
