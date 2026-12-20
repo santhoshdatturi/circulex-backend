@@ -31,5 +31,5 @@ Canonical record of product, security, and infrastructure decisions governing `c
 - **Rationale:** Separates immutable OS tooling from AZ/capacity selection, avoids baking secrets into AMIs or exposing broad GitHub tokens to sandboxes, and lets users recover cleanly from transient sandbox failures.
 
 ## 7. Data Modeling & Naming Standards
-- **Decision:** Database enums use `CHECK` constraints via `check_enum()` (`app/models/common.py`) per `docs/DATABASE_RULES.md`, and `table=True` SQLModel entities remain separated from API `*Read` schemas.
+- **Decision:** New database enums use `CHECK` constraints via `check_enum()` (`app/models/common.py`) per `docs/DATABASE_RULES.md`; non-DB API schemas use `pydantic.BaseModel`, and separate `*Read` schemas are defined only when redacting fields, omitting internal columns, or reshaping relationships (for example, `McpServerRead` and `CircularRead`).
 - **Naming:** Always use full, unabbreviated canonical names for services, paths, and configuration keys without cutting off words (for example, `circulex-agent-runtime.service`, `/opt/circulex/circulex-agent-runtime`, and `EC2_AGENT_RUNTIME_REPO_URL` rather than shortened variants like `circulex-runtime`).

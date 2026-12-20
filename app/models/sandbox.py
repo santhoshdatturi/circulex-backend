@@ -3,6 +3,8 @@ from enum import StrEnum
 from typing import Optional
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel
+from pydantic import Field as PydanticField
 from sqlmodel import Field, SQLModel
 
 from app.models.common import check_enum
@@ -18,7 +20,17 @@ class SandboxStatus(StrEnum):
     FAILED = "failed"
 
 
-class SandboxInstanceBase(SQLModel):
+class SandboxInstance(SQLModel, table=True):
+    __tablename__ = "sandbox_instances"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
+    team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
+    circular_id: UUID = Field(
+        foreign_key="regulatory_circulars.id",
+        unique=True,
+        index=True,
+        nullable=False,
+    )
     ec2_instance_id: Optional[str] = Field(default=None, index=True, max_length=64)
     instance_type: str = Field(default="t3.medium", max_length=40)
     ami_id: Optional[str] = Field(default=None, max_length=64)
@@ -33,19 +45,6 @@ class SandboxInstanceBase(SQLModel):
         ),
     )
     last_error: Optional[str] = Field(default=None, max_length=2000)
-
-
-class SandboxInstance(SandboxInstanceBase, table=True):
-    __tablename__ = "sandbox_instances"
-
-    id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
-    team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
-    circular_id: UUID = Field(
-        foreign_key="regulatory_circulars.id",
-        unique=True,
-        index=True,
-        nullable=False,
-    )
     provisioned_at: Optional[datetime] = Field(default=None, nullable=True)
     stopped_at: Optional[datetime] = Field(default=None, nullable=True)
     terminated_at: Optional[datetime] = Field(default=None, nullable=True)
@@ -57,37 +56,26 @@ class SandboxInstance(SandboxInstanceBase, table=True):
     )
 
 
-class SandboxInstanceRead(SandboxInstanceBase):
-    id: UUID
-    team_id: str
-    circular_id: UUID
-    provisioned_at: Optional[datetime] = None
-    stopped_at: Optional[datetime] = None
-    terminated_at: Optional[datetime] = None
-    created_at: datetime
-    updated_at: datetime
-
-
-class ScopedGitHubTokenItem(SQLModel):
+class ScopedGitHubTokenItem(BaseModel):
     github_installation_id: int
     token: str
     expires_at: str
     repositories: list[str]
 
 
-class SandboxGitHubTokensResponse(SQLModel):
+class SandboxGitHubTokensResponse(BaseModel):
     circular_id: UUID
     tokens: list[ScopedGitHubTokenItem]
 
 
-class SandboxMcpServerItem(SQLModel):
+class SandboxMcpServerItem(BaseModel):
     id: UUID
     name: str
     url: str
     transport: McpTransport
-    headers: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, str] = PydanticField(default_factory=dict)
 
 
-class SandboxMcpServersResponse(SQLModel):
+class SandboxMcpServersResponse(BaseModel):
     circular_id: UUID
     servers: list[SandboxMcpServerItem]

@@ -39,7 +39,7 @@ _INACTIVE_SANDBOX_STATUSES = (
 )
 
 
-async def _load_target_repositories(
+async def load_target_repositories(
     db: AsyncSession,
     *,
     team_id: str,
@@ -86,7 +86,8 @@ async def start_circular_sandbox(
     *,
     circular: RegulatoryCircular,
     s3_object_key: str,
-    repository_ids: list[UUID],
+    repository_ids: list[UUID] | None = None,
+    target_repositories: list[TargetRepositorySpec] | None = None,
 ) -> SandboxInstance:
     """Creates/updates SandboxInstance and starts the Temporal EC2 lifecycle workflow."""
     task_queue = f"sandbox-{circular.id}"
@@ -118,8 +119,12 @@ async def start_circular_sandbox(
 
     await db.flush()
 
-    target_repos = await _load_target_repositories(
-        db, team_id=circular.team_id, repository_ids=repository_ids
+    target_repos = (
+        target_repositories
+        if target_repositories is not None
+        else await load_target_repositories(
+            db, team_id=circular.team_id, repository_ids=repository_ids or []
+        )
     )
     sandbox_api_jwt = create_sandbox_jwt(
         str(circular.id),

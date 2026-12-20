@@ -231,29 +231,54 @@ async def create_mcp_server(
         payload.auth_config,
     )
 
-    await auth_service.ensure_user_and_team_exist(db, user_id=user_id, team_id=team_id)
+    def _build_server() -> McpServer:
+        return McpServer(
+            team_id=team_id,
+            created_by_id=user_id,
+            name=resolved_name,
+            url=validated_url,
+            transport=payload.transport,
+            auth_type=payload.auth_type,
+            encrypted_auth_config=encrypted_auth_config,
+            auth_metadata=auth_metadata,
+            is_active=payload.is_active,
+            status=McpServerStatus.UNTESTED,
+        )
 
-    server = McpServer(
-        team_id=team_id,
-        created_by_id=user_id,
-        name=resolved_name,
-        url=validated_url,
-        transport=payload.transport,
-        auth_type=payload.auth_type,
-        encrypted_auth_config=encrypted_auth_config,
-        auth_metadata=auth_metadata,
-        is_active=payload.is_active,
-        status=McpServerStatus.UNTESTED,
-    )
-    db.add(server)
-    try:
-        await db.flush()
-    except IntegrityError as exc:
-        raise ConflictError(
+    def _conflict_error() -> ConflictError:
+        return ConflictError(
             "An MCP server with this name already exists in your team.",
             code=ErrorCode.MCP_SERVER_CONFLICT,
             context={"team_id": team_id, "name": resolved_name},
-        ) from exc
+        )
+
+    server = _build_server()
+    try:
+        async with db.begin_nested():
+            db.add(server)
+            await db.flush()
+    except IntegrityError as exc:
+        existing_id = (
+            await db.execute(
+                select(col(McpServer.id)).where(
+                    col(McpServer.team_id) == team_id,
+                    col(McpServer.name) == resolved_name,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_id is not None:
+            raise _conflict_error() from exc
+
+        await auth_service.ensure_user_and_team_exist(
+            db, user_id=user_id, team_id=team_id
+        )
+        server = _build_server()
+        try:
+            async with db.begin_nested():
+                db.add(server)
+                await db.flush()
+        except IntegrityError as retry_exc:
+            raise _conflict_error() from retry_exc
 
     await db.refresh(server)
     return server

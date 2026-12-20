@@ -3,8 +3,7 @@ from enum import StrEnum
 from typing import Literal, Optional
 from uuid import UUID
 
-from pydantic import Field
-from sqlmodel import SQLModel
+from pydantic import BaseModel, Field
 
 
 class ParameterProposalReviewStatus(StrEnum):
@@ -15,7 +14,7 @@ class ParameterProposalReviewStatus(StrEnum):
     APPLIED = "applied"
 
 
-class ParameterProposalView(SQLModel):
+class ParameterProposalView(BaseModel):
     proposal_id: str
     clause_id: str = ""
     bank_policy_ref: str = ""
@@ -38,7 +37,7 @@ class ParameterProposalView(SQLModel):
     applied_at: Optional[datetime] = None
 
 
-class ObligationMappingView(SQLModel):
+class ObligationMappingView(BaseModel):
     clause_id: str
     bank_policy_ref: str
     mcp_source: Optional[str] = None
@@ -46,7 +45,7 @@ class ObligationMappingView(SQLModel):
     required_change: str
 
 
-class ParameterChangeView(SQLModel):
+class ParameterChangeView(BaseModel):
     repository: str
     file_path: str
     parameter_or_rule: str
@@ -56,7 +55,7 @@ class ParameterChangeView(SQLModel):
     explanation: str = ""
 
 
-class ComplianceReportRead(SQLModel):
+class ComplianceReportRead(BaseModel):
     circular_id: UUID
     report_available: bool = True
     change_scope: str = "code_only"
@@ -69,15 +68,15 @@ class ComplianceReportRead(SQLModel):
     parameter_changes: list[ParameterChangeView] = Field(default_factory=list)
 
 
-class MakerSubmitRequest(SQLModel):
+class MakerSubmitRequest(BaseModel):
     proposed_value: Optional[str] = Field(default=None, max_length=255)
     note: Optional[str] = Field(default=None, max_length=1000)
 
 
-class CheckerDecisionRequest(SQLModel):
+class CheckerDecisionRequest(BaseModel):
     decision: Literal["approve", "reject"]
     note: Optional[str] = Field(default=None, max_length=1000)
 
 
-class ApplyProposalRequest(SQLModel):
+class ApplyProposalRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=1000)

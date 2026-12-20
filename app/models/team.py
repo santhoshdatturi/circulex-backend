@@ -10,17 +10,14 @@ if TYPE_CHECKING:
     from app.models.mcp import McpServer
 
 
-class TeamBase(SQLModel):
-    name: str = Field(default="Team", min_length=1, max_length=150)
-    slug: Optional[str] = Field(default=None, index=True, max_length=80)
-
-
-class Team(TeamBase, table=True):
+class Team(SQLModel, table=True):
     """Minimal bank/team tenant synced from Clerk Organizations via webhooks."""
 
     __tablename__ = "teams"
 
     id: str = Field(primary_key=True, index=True)
+    name: str = Field(default="Team", min_length=1, max_length=150)
+    slug: Optional[str] = Field(default=None, index=True, max_length=80)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
@@ -48,9 +45,3 @@ class Team(TeamBase, table=True):
         back_populates="team",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
-
-
-class TeamRead(TeamBase):
-    id: str
-    created_at: datetime
-    updated_at: datetime

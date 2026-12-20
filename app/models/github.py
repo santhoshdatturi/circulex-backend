@@ -2,6 +2,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, List, Optional
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel
+from pydantic import Field as PydanticField
 from sqlalchemy import UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -10,20 +12,17 @@ if TYPE_CHECKING:
     from app.models.team import Team
 
 
-class GitHubInstallationBase(SQLModel):
-    github_installation_id: int = Field(unique=True, index=True, nullable=False)
-    account_login: str = Field(min_length=1, max_length=120)
-    account_type: str = Field(default="Organization", max_length=40)
-    avatar_url: Optional[str] = Field(default=None, nullable=True)
-    repository_selection: str = Field(default="all", max_length=20)
-
-
-class GitHubInstallation(GitHubInstallationBase, table=True):
+class GitHubInstallation(SQLModel, table=True):
     __tablename__ = "github_installations"
 
     id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
     team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
     connected_by_id: str = Field(foreign_key="users.id", index=True, nullable=False)
+    github_installation_id: int = Field(unique=True, index=True, nullable=False)
+    account_login: str = Field(min_length=1, max_length=120)
+    account_type: str = Field(default="Organization", max_length=40)
+    avatar_url: Optional[str] = Field(default=None, nullable=True)
+    repository_selection: str = Field(default="all", max_length=20)
     is_active: bool = Field(default=True, nullable=False)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
@@ -39,15 +38,7 @@ class GitHubInstallation(GitHubInstallationBase, table=True):
     )
 
 
-class ConnectedRepositoryBase(SQLModel):
-    github_repo_id: int = Field(index=True, nullable=False)
-    full_name: str = Field(min_length=3, max_length=255)
-    default_branch: str = Field(default="main", min_length=1, max_length=120)
-    private: bool = Field(default=True, nullable=False)
-    html_url: Optional[str] = Field(default=None, nullable=True)
-
-
-class ConnectedRepository(ConnectedRepositoryBase, table=True):
+class ConnectedRepository(SQLModel, table=True):
     __tablename__ = "connected_repositories"
     __table_args__ = (
         UniqueConstraint(
@@ -63,6 +54,11 @@ class ConnectedRepository(ConnectedRepositoryBase, table=True):
         foreign_key="github_installations.id", index=True, nullable=False
     )
     connected_by_id: str = Field(foreign_key="users.id", index=True, nullable=False)
+    github_repo_id: int = Field(index=True, nullable=False)
+    full_name: str = Field(min_length=3, max_length=255)
+    default_branch: str = Field(default="main", min_length=1, max_length=120)
+    private: bool = Field(default=True, nullable=False)
+    html_url: Optional[str] = Field(default=None, nullable=True)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
@@ -80,33 +76,17 @@ class ConnectedRepository(ConnectedRepositoryBase, table=True):
     )
 
 
-class GitHubInstallationCallbackRequest(SQLModel):
+class GitHubInstallationCallbackRequest(BaseModel):
     github_installation_id: int
     state: Optional[str] = None
     code: Optional[str] = None
 
 
-class GitHubInstallationRead(GitHubInstallationBase):
-    id: UUID
-    team_id: str
-    connected_by_id: str
-    is_active: bool
-    created_at: datetime
-    updated_at: datetime
-
-
-class GitHubInstallUrlResponse(SQLModel):
+class GitHubInstallUrlResponse(BaseModel):
     install_url: str
 
 
-class ConnectedRepositoryUpdate(SQLModel):
-    default_branch: Optional[str] = Field(default=None, min_length=1, max_length=120)
-
-
-class ConnectedRepositoryRead(ConnectedRepositoryBase):
-    id: UUID
-    team_id: str
-    installation_id: UUID
-    connected_by_id: str
-    created_at: datetime
-    updated_at: datetime
+class ConnectedRepositoryUpdate(BaseModel):
+    default_branch: Optional[str] = PydanticField(
+        default=None, min_length=1, max_length=120
+    )

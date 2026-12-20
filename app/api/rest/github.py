@@ -13,11 +13,9 @@ from app.api.dependencies import (
 from app.infrastructure.database import get_db_session
 from app.models.github import (
     ConnectedRepository,
-    ConnectedRepositoryRead,
     ConnectedRepositoryUpdate,
     GitHubInstallation,
     GitHubInstallationCallbackRequest,
-    GitHubInstallationRead,
     GitHubInstallUrlResponse,
 )
 from app.services import github_service
@@ -39,58 +37,55 @@ async def get_github_install_url(
     )
 
 
-@router.post("/installations/callback", response_model=GitHubInstallationRead)
+@router.post("/installations/callback", response_model=GitHubInstallation)
 async def github_installation_callback(
     payload: GitHubInstallationCallbackRequest,
     user_id: Annotated[str, Depends(get_current_user_id)],
     team_id: Annotated[str, Depends(require_team_admin)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> GitHubInstallationRead:
+) -> GitHubInstallation:
     """
     Completes the GitHub App installation callback (dashboard or Marketplace),
     fetches installation details from GitHub, and upserts the local record.
     """
-    installation = await github_service.connect_installation_from_callback(
+    return await github_service.connect_installation_from_callback(
         db,
         team_id=team_id,
         user_id=user_id,
         payload=payload,
     )
-    return GitHubInstallationRead.model_validate(installation)
 
 
-@router.get("/installations", response_model=list[GitHubInstallationRead])
+@router.get("/installations", response_model=list[GitHubInstallation])
 async def list_github_installations(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[GitHubInstallationRead]:
+) -> list[GitHubInstallation]:
     stmt = (
         select(GitHubInstallation)
         .where(col(GitHubInstallation.team_id) == team_id)
         .order_by(col(GitHubInstallation.created_at).desc())
     )
-    installations = list((await db.execute(stmt)).scalars().all())
-    return [GitHubInstallationRead.model_validate(inst) for inst in installations]
+    return list((await db.execute(stmt)).scalars().all())
 
 
 @router.post(
     "/installations/{installation_id}/sync",
-    response_model=list[ConnectedRepositoryRead],
+    response_model=list[ConnectedRepository],
 )
 async def sync_installation_repositories(
     installation_id: UUID,
     user_id: Annotated[str, Depends(get_current_user_id)],
     team_id: Annotated[str, Depends(require_team_admin)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[ConnectedRepositoryRead]:
+) -> list[ConnectedRepository]:
     """Re-synchronizes accessible repositories for a linked GitHub App installation."""
-    repositories = await github_service.sync_installation_by_id(
+    return await github_service.sync_installation_by_id(
         db,
         team_id=team_id,
         installation_id=installation_id,
         user_id=user_id,
     )
-    return [ConnectedRepositoryRead.model_validate(repo) for repo in repositories]
 
 
 @router.delete(
@@ -110,34 +105,32 @@ async def disconnect_github_installation(
     )
 
 
-@router.get("/repositories", response_model=list[ConnectedRepositoryRead])
+@router.get("/repositories", response_model=list[ConnectedRepository])
 async def list_connected_repositories(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[ConnectedRepositoryRead]:
+) -> list[ConnectedRepository]:
     stmt = (
         select(ConnectedRepository)
         .where(col(ConnectedRepository.team_id) == team_id)
         .order_by(col(ConnectedRepository.created_at).desc())
     )
-    repositories = list((await db.execute(stmt)).scalars().all())
-    return [ConnectedRepositoryRead.model_validate(repo) for repo in repositories]
+    return list((await db.execute(stmt)).scalars().all())
 
 
 @router.patch(
     "/repositories/{repository_id}",
-    response_model=ConnectedRepositoryRead,
+    response_model=ConnectedRepository,
 )
 async def update_connected_repository(
     repository_id: UUID,
     payload: ConnectedRepositoryUpdate,
     team_id: Annotated[str, Depends(require_team_admin)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ConnectedRepositoryRead:
-    repository = await github_service.update_repository(
+) -> ConnectedRepository:
+    return await github_service.update_repository(
         db,
         repository_id=repository_id,
         team_id=team_id,
         payload=payload,
     )
-    return ConnectedRepositoryRead.model_validate(repository)

@@ -3,13 +3,14 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, List, Optional
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict
+from pydantic import Field as PydanticField
 from sqlalchemy import UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
-from app.models.file import StoredFileRead
+from app.models.file import StoredFile
 
 if TYPE_CHECKING:
-    from app.models.file import StoredFile
     from app.models.github import ConnectedRepository
     from app.models.team import Team
 
@@ -71,16 +72,7 @@ class RegulatoryCircular(CircularBase, table=True):
     )
 
 
-class CircularRepositoryBase(SQLModel):
-    branch_name: Optional[str] = Field(default=None, max_length=255)
-    pr_number: Optional[int] = Field(default=None, nullable=True)
-    pr_url: Optional[str] = Field(default=None, nullable=True)
-    status: CircularRepositoryStatus = Field(
-        default=CircularRepositoryStatus.PENDING, index=True, nullable=False
-    )
-
-
-class CircularRepository(CircularRepositoryBase, table=True):
+class CircularRepository(SQLModel, table=True):
     """Tracks each target repository and its branch/PR for a regulatory circular."""
 
     __tablename__ = "circular_repositories"
@@ -100,6 +92,12 @@ class CircularRepository(CircularRepositoryBase, table=True):
     repository_id: UUID = Field(
         foreign_key="connected_repositories.id", index=True, nullable=False
     )
+    branch_name: Optional[str] = Field(default=None, max_length=255)
+    pr_number: Optional[int] = Field(default=None, nullable=True)
+    pr_url: Optional[str] = Field(default=None, nullable=True)
+    status: CircularRepositoryStatus = Field(
+        default=CircularRepositoryStatus.PENDING, index=True, nullable=False
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
@@ -115,10 +113,16 @@ class CircularRepository(CircularRepositoryBase, table=True):
     )
 
 
-class CircularRepositoryRead(CircularRepositoryBase):
+class CircularRepositoryRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID
     circular_id: UUID
     repository_id: UUID
+    branch_name: Optional[str] = None
+    pr_number: Optional[int] = None
+    pr_url: Optional[str] = None
+    status: CircularRepositoryStatus
     created_at: datetime
     updated_at: datetime
 
@@ -128,11 +132,11 @@ class CircularCreate(CircularBase):
     repository_ids: List[UUID] = Field(default_factory=list)
 
 
-class CircularUpdate(SQLModel):
-    title: Optional[str] = Field(default=None, min_length=1, max_length=255)
-    regulator: Optional[str] = Field(default=None, max_length=120)
-    reference_number: Optional[str] = Field(default=None, max_length=120)
-    notes: Optional[str] = Field(default=None, max_length=2000)
+class CircularUpdate(BaseModel):
+    title: Optional[str] = PydanticField(default=None, min_length=1, max_length=255)
+    regulator: Optional[str] = PydanticField(default=None, max_length=120)
+    reference_number: Optional[str] = PydanticField(default=None, max_length=120)
+    notes: Optional[str] = PydanticField(default=None, max_length=2000)
     repository_ids: Optional[List[UUID]] = None
 
 
@@ -141,7 +145,7 @@ class CircularRead(CircularBase):
     team_id: str
     uploaded_by_id: str
     file_id: UUID
-    file: Optional[StoredFileRead] = None
+    file: Optional[StoredFile] = None
     status: CircularStatus
     temporal_workflow_id: Optional[str] = None
     repositories: List[CircularRepositoryRead] = Field(default_factory=list)

@@ -1,9 +1,10 @@
-from typing import Annotated
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 from sqlmodel import col, select
 
 from app.api.dependencies import (
@@ -34,6 +35,7 @@ async def list_mcp_servers(
     stmt = (
         select(McpServer)
         .where(col(McpServer.team_id) == team_id)
+        .options(defer(cast(Any, McpServer.encrypted_auth_config)))
         .order_by(col(McpServer.created_at).desc())
     )
     servers = list((await db.execute(stmt)).scalars().all())

@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
+from pydantic import BaseModel, ConfigDict
+from pydantic import Field as PydanticField
 from sqlalchemy import Column, UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -30,15 +32,7 @@ class McpServerStatus(StrEnum):
     FAILED = "failed"
 
 
-class McpServerBase(SQLModel):
-    name: str = Field(min_length=1, max_length=120)
-    url: str = Field(min_length=1, max_length=2048)
-    transport: McpTransport = Field(default=McpTransport.STREAMABLE_HTTP)
-    auth_type: McpAuthType = Field(default=McpAuthType.NONE)
-    is_active: bool = Field(default=True)
-
-
-class McpServer(McpServerBase, table=True):
+class McpServer(SQLModel, table=True):
     """Bank-configured remote MCP endpoint and Fernet-encrypted credentials."""
 
     __tablename__ = "mcp_servers"
@@ -49,6 +43,8 @@ class McpServer(McpServerBase, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
     team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
     created_by_id: str = Field(foreign_key="users.id", index=True, nullable=False)
+    name: str = Field(min_length=1, max_length=120)
+    url: str = Field(min_length=1, max_length=2048)
 
     transport: McpTransport = Field(
         default=McpTransport.STREAMABLE_HTTP,
@@ -83,42 +79,49 @@ class McpServer(McpServerBase, table=True):
     team: Optional["Team"] = Relationship(back_populates="mcp_servers")
 
 
-class McpAuthConfigInput(SQLModel):
+class McpAuthConfigInput(BaseModel):
     """Write-only credential inputs accepted on create/update."""
 
-    token: Optional[str] = Field(default=None, max_length=4096)
-    header_name: Optional[str] = Field(default=None, max_length=120)
-    api_key: Optional[str] = Field(default=None, max_length=4096)
-    token_url: Optional[str] = Field(default=None, max_length=2048)
-    client_id: Optional[str] = Field(default=None, max_length=512)
-    client_secret: Optional[str] = Field(default=None, max_length=4096)
-    scope: Optional[str] = Field(default=None, max_length=512)
-    audience: Optional[str] = Field(default=None, max_length=512)
+    token: Optional[str] = PydanticField(default=None, max_length=4096)
+    header_name: Optional[str] = PydanticField(default=None, max_length=120)
+    api_key: Optional[str] = PydanticField(default=None, max_length=4096)
+    token_url: Optional[str] = PydanticField(default=None, max_length=2048)
+    client_id: Optional[str] = PydanticField(default=None, max_length=512)
+    client_secret: Optional[str] = PydanticField(default=None, max_length=4096)
+    scope: Optional[str] = PydanticField(default=None, max_length=512)
+    audience: Optional[str] = PydanticField(default=None, max_length=512)
 
 
-class McpServerCreate(SQLModel):
-    name: Optional[str] = Field(default=None, max_length=120)
-    url: str = Field(min_length=1, max_length=2048)
-    transport: McpTransport = Field(default=McpTransport.STREAMABLE_HTTP)
-    auth_type: McpAuthType = Field(default=McpAuthType.NONE)
+class McpServerCreate(BaseModel):
+    name: Optional[str] = PydanticField(default=None, max_length=120)
+    url: str = PydanticField(min_length=1, max_length=2048)
+    transport: McpTransport = McpTransport.STREAMABLE_HTTP
+    auth_type: McpAuthType = McpAuthType.NONE
     auth_config: Optional[McpAuthConfigInput] = None
-    is_active: bool = Field(default=True)
+    is_active: bool = True
 
 
-class McpServerUpdate(SQLModel):
-    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
-    url: Optional[str] = Field(default=None, min_length=1, max_length=2048)
+class McpServerUpdate(BaseModel):
+    name: Optional[str] = PydanticField(default=None, min_length=1, max_length=120)
+    url: Optional[str] = PydanticField(default=None, min_length=1, max_length=2048)
     transport: Optional[McpTransport] = None
     auth_type: Optional[McpAuthType] = None
     auth_config: Optional[McpAuthConfigInput] = None
     is_active: Optional[bool] = None
 
 
-class McpServerRead(McpServerBase):
+class McpServerRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID
     team_id: str
     created_by_id: str
-    auth_metadata: dict[str, Any] = Field(default_factory=dict)
+    name: str
+    url: str
+    transport: McpTransport
+    auth_type: McpAuthType
+    is_active: bool
+    auth_metadata: dict[str, Any] = PydanticField(default_factory=dict)
     status: McpServerStatus
     last_error_code: Optional[str] = None
     last_tested_at: Optional[datetime] = None
@@ -126,13 +129,13 @@ class McpServerRead(McpServerBase):
     updated_at: datetime
 
 
-class McpToolInfo(SQLModel):
+class McpToolInfo(BaseModel):
     name: str
     description: Optional[str] = None
 
 
-class McpServerTestResponse(SQLModel):
+class McpServerTestResponse(BaseModel):
     server: McpServerRead
     server_name: Optional[str] = None
     server_version: Optional[str] = None
-    tools: list[McpToolInfo] = Field(default_factory=list)
+    tools: list[McpToolInfo] = PydanticField(default_factory=list)

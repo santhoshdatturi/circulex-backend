@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_token_claims, security
 from app.infrastructure.database import get_db_session
-from app.models.user import SessionResponse, UserRead
+from app.models.user import SessionResponse
 from app.services import auth_service
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -31,6 +31,6 @@ async def sync_session(
         fetch_remote=not is_mock,
     )
     return SessionResponse(
-        user=UserRead.model_validate(user),
+        user=user,
         is_new_user=is_new_user,
     )

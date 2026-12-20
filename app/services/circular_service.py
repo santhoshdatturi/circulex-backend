@@ -114,9 +114,14 @@ async def create_circular(
         )
     s3_object_key = f"{StorageScope.CIRCULAR.value}/{activated_row[1]}"
 
-    target_repo_ids = await _validate_team_repositories(
-        db, payload.repository_ids, team_id
+    deduped_repo_ids = list(dict.fromkeys(payload.repository_ids))
+    target_repos = await sandbox_service.load_target_repositories(
+        db, team_id=team_id, repository_ids=deduped_repo_ids
     )
+    found_repo_ids = {UUID(spec.repository_id) for spec in target_repos}
+    missing = [repo_id for repo_id in deduped_repo_ids if repo_id not in found_repo_ids]
+    if missing:
+        raise RepositoryNotFound(str(missing[0]))
 
     circular = RegulatoryCircular(
         **payload.model_dump(exclude={"repository_ids"}),
@@ -132,7 +137,7 @@ async def create_circular(
             context={"file_id": str(payload.file_id)},
         ) from exc
 
-    for repo_id in target_repo_ids:
+    for repo_id in deduped_repo_ids:
         db.add(
             CircularRepository(
                 team_id=team_id,
@@ -140,14 +145,14 @@ async def create_circular(
                 repository_id=repo_id,
             )
         )
-    if target_repo_ids:
+    if deduped_repo_ids:
         await db.flush()
 
     await sandbox_service.start_circular_sandbox(
         db,
         circular=circular,
         s3_object_key=s3_object_key,
-        repository_ids=target_repo_ids,
+        target_repositories=target_repos,
     )
 
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)

@@ -17,28 +17,26 @@ from app.models.file import (
     FileUploadRequest,
     FileUploadResponse,
     StoredFile,
-    StoredFileRead,
 )
 from app.services import storage_service
 
 router = APIRouter(prefix="/files", tags=["Files"])
 
 
-@router.get("", response_model=list[StoredFileRead])
+@router.get("", response_model=list[StoredFile])
 async def list_files(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     is_active: Annotated[Optional[bool], Query()] = True,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[StoredFileRead]:
+) -> list[StoredFile]:
     """Lists uploaded files belonging to the active team with their original filenames."""
     stmt = select(StoredFile).where(col(StoredFile.team_id) == team_id)
     if is_active is not None:
         stmt = stmt.where(col(StoredFile.is_active) == is_active)
     stmt = stmt.order_by(col(StoredFile.created_at).desc()).offset(offset).limit(limit)
-    files = list((await db.execute(stmt)).scalars().all())
-    return [StoredFileRead.model_validate(f) for f in files]
+    return list((await db.execute(stmt)).scalars().all())
 
 
 @router.post(
