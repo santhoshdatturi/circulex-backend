@@ -17,6 +17,7 @@ from app.core.errors import (
     NotFoundError,
     ValidationFailed,
 )
+from app.core.telemetry import record_span_error
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
         status_code = _status_code_for_error(exc)
+        record_span_error(exc, code=str(exc.code), status_code=status_code)
         if status_code >= 500:
             logger.error(
                 "Application error code=%s context=%s",
@@ -81,6 +83,11 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_: Request, exc: Exception) -> JSONResponse:
+        record_span_error(
+            exc,
+            code=str(ErrorCode.INTERNAL_OPERATION_FAILED),
+            status_code=500,
+        )
         logger.error("Unexpected application error", exc_info=exc)
         return JSONResponse(
             status_code=500,

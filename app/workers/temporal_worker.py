@@ -4,6 +4,8 @@ import logging
 from temporalio.worker import Worker
 
 from app.core.config import settings
+from app.core.telemetry import setup_telemetry, shutdown_telemetry
+from app.infrastructure.database import engine
 from app.infrastructure.providers.temporal import get_temporal_client
 from app.workflows.activities import (
     provision_sandbox_ec2,
@@ -21,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 async def run_worker() -> None:
     """Starts the Temporal control-plane worker for EC2 lifecycle orchestration."""
+    setup_telemetry(service_name="circulex-temporal-worker", db_engine=engine)
     logging.basicConfig(level=logging.INFO)
     settings.validate_production()
     client = await get_temporal_client()
@@ -42,7 +45,10 @@ async def run_worker() -> None:
         "Starting Temporal control-plane worker on task_queue=%s",
         settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
     )
-    await worker.run()
+    try:
+        await worker.run()
+    finally:
+        shutdown_telemetry()
 
 
 if __name__ == "__main__":

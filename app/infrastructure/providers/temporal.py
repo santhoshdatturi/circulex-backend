@@ -3,6 +3,7 @@ from datetime import timedelta
 from typing import Any, Optional
 
 from temporalio.client import Client
+from temporalio.contrib.opentelemetry import TracingInterceptor
 
 from app.core.config import settings
 from app.workflows.circular_workflow import CircularImplementationWorkflow
@@ -28,6 +29,7 @@ async def get_temporal_client() -> Client:
         namespace=settings.TEMPORAL_NAMESPACE,
         api_key=settings.TEMPORAL_API_KEY or None,
         tls=bool(settings.TEMPORAL_API_KEY or settings.TEMPORAL_TLS_ENABLED),
+        interceptors=[TracingInterceptor()] if settings.OTEL_ENABLED else [],
     )
     return _client
 

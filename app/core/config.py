@@ -7,7 +7,7 @@ from typing import Any, List, Optional, override
 
 import boto3
 from botocore.exceptions import ClientError
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -253,6 +253,13 @@ class Settings(BaseSettings):
     TEMPORAL_PR_REVIEW_TIMEOUT_DAYS: int = (
         14  # Max days workflow waits for PR merge/close before terminating EC2
     )
+
+    # OpenTelemetry Observability (OTLP http/protobuf traces)
+    OTEL_ENABLED: bool = False
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = "http://localhost:4318"
+    OTEL_EXPORTER_OTLP_HEADERS: str = ""
+    OTEL_TRACES_SAMPLE_RATE: float = Field(default=1.0, ge=0.0, le=1.0)
+    OTEL_SQL_COMMENTER_ENABLED: bool = True
 
     @classmethod
     @override

@@ -11,6 +11,7 @@ from app.core.errors import (
     InvalidAuthenticationToken,
 )
 from app.core.security import verify_clerk_token, verify_sandbox_jwt
+from app.core.telemetry import set_span_attributes
 
 security = HTTPBearer(auto_error=False)
 
@@ -30,6 +31,7 @@ async def get_token_claims(
     if not token_claims.get("sub"):
         raise InvalidAuthenticationToken()
 
+    set_span_attributes({"circulex.user_id": str(token_claims["sub"])})
     return token_claims
 
 
@@ -53,7 +55,9 @@ async def get_current_team_id(
     )
     if not team_id:
         raise Forbidden("An active team is required to perform this action.")
-    return str(team_id)
+    resolved_team_id = str(team_id)
+    set_span_attributes({"circulex.team_id": resolved_team_id})
+    return resolved_team_id
 
 
 async def get_current_team_role(
@@ -72,9 +76,11 @@ async def get_current_team_role(
         normalized = f"org:{normalized}"
 
     try:
-        return TeamRole(normalized)
+        role = TeamRole(normalized)
     except ValueError as exc:
         raise Forbidden(f"Unsupported team role: {raw_role}") from exc
+    set_span_attributes({"circulex.team_role": str(role)})
+    return role
 
 
 def require_team_roles(*allowed_roles: TeamRole):
@@ -105,9 +111,17 @@ async def get_sandbox_team_id(
         raise AuthenticationRequired()
 
     try:
-        return verify_sandbox_jwt(
+        team_id = verify_sandbox_jwt(
             credentials.credentials,
             expected_circular_id=str(circular_id),
         )
     except ValueError as exc:
         raise InvalidAuthenticationToken(str(exc)) from exc
+    set_span_attributes(
+        {
+            "circulex.team_id": team_id,
+            "circulex.circular_id": str(circular_id),
+            "circulex.caller": "sandbox",
+        }
+    )
+    return team_id
