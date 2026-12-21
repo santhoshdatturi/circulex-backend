@@ -143,6 +143,7 @@ async def start_circular_sandbox(
         stop_on_pr_wait=settings.EC2_SANDBOX_STOP_ON_PR_WAIT,
         boot_timeout_seconds=settings.TEMPORAL_SANDBOX_BOOT_TIMEOUT_SECONDS,
         pr_review_timeout_days=settings.TEMPORAL_PR_REVIEW_TIMEOUT_DAYS,
+        sandbox_retention_seconds=settings.TEMPORAL_SANDBOX_RETENTION_SECONDS,
     )
 
     try:

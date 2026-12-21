@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
+from sqlalchemy import case as sa_case
 from sqlalchemy import update as sa_update
 from sqlmodel import col
 from temporalio import activity
@@ -35,10 +36,22 @@ async def _update_sandbox_record(
     last_error: str | None = None,
     timestamp_field: Literal["provisioned_at", "stopped_at", "terminated_at"]
     | None = None,
+    preserve_statuses: tuple[SandboxStatus, ...] = (),
 ) -> None:
     now = datetime.now(UTC)
+    status_value: object = (
+        sa_case(
+            (
+                col(SandboxInstance.status).in_(preserve_statuses),
+                col(SandboxInstance.status),
+            ),
+            else_=status,
+        )
+        if preserve_statuses
+        else status
+    )
     values: dict[str, object] = {
-        "status": status,
+        "status": status_value,
         "updated_at": now,
     }
     optional_fields = {
@@ -124,12 +137,17 @@ async def wait_for_ec2_running(instance_id: str, circular_id: str) -> str:
 
 @activity.defn(name="stop_sandbox_ec2")
 async def stop_sandbox_ec2(instance_id: str, circular_id: str) -> None:
-    """Stops the EC2 sandbox while waiting for human PR review."""
+    """Stops the EC2 sandbox while preserving its EBS volume."""
+    state = await ec2_provider.describe_instance_state(instance_id)
+    if state in ("terminated", "shutting-down", "stopped", "stopping"):
+        return
+
     await ec2_provider.stop_instance(instance_id)
     await _update_sandbox_record(
         circular_id,
         status=SandboxStatus.STOPPED,
         timestamp_field="stopped_at",
+        preserve_statuses=(SandboxStatus.FAILED,),
     )
 
 

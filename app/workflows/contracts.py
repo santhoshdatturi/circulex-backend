@@ -32,6 +32,7 @@ class CircularWorkflowInput:
     stop_on_pr_wait: bool = True
     boot_timeout_seconds: int = 300
     pr_review_timeout_days: int = 14
+    sandbox_retention_seconds: int = 0
 
 
 @dataclass

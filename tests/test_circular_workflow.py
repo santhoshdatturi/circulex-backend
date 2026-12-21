@@ -37,6 +37,7 @@ class _WorkflowHarness:
     feedback_started_event: asyncio.Event = field(default_factory=asyncio.Event)
     feedback_cancelled: int = 0
     stopped_event: asyncio.Event = field(default_factory=asyncio.Event)
+    terminated_event: asyncio.Event = field(default_factory=asyncio.Event)
     terminate_calls: int = 0
 
 
@@ -58,6 +59,8 @@ async def _run_with_workers(
     workflow_id: str,
     fail_feedback: bool = False,
     block_feedback: bool = False,
+    pipeline_error: Exception | None = None,
+    wait_for_stop: bool = True,
 ) -> AsyncGenerator[tuple[WorkflowEnvironment, Any, _WorkflowHarness]]:
     """Starts a time-skipping Temporal env, workers, and CircularImplementationWorkflow."""
     harness = _WorkflowHarness()
@@ -88,6 +91,9 @@ async def _run_with_workers(
     async def mock_run_compliance_pipeline(
         payload: RunCompliancePipelineInput,
     ) -> list[PullRequestResult]:
+        if pipeline_error is not None:
+            harness.events.append("pipeline_fail")
+            raise pipeline_error
         harness.events.append("pipeline")
         return pr_results
 
@@ -129,6 +135,7 @@ async def _run_with_workers(
     async def mock_terminate_sandbox_ec2(instance_id: str, circular_id: str) -> None:
         harness.events.append("terminate_ec2")
         harness.terminate_calls += 1
+        harness.terminated_event.set()
 
     control_activities: list[Callable[..., Any]] = [
         mock_update_circular_status,
@@ -165,7 +172,8 @@ async def _run_with_workers(
             id=workflow_id,
             task_queue="control-queue",
         )
-        await asyncio.wait_for(harness.stopped_event.wait(), timeout=10)
+        if wait_for_stop:
+            await asyncio.wait_for(harness.stopped_event.wait(), timeout=10)
         yield env, handle, harness
 
 
@@ -523,3 +531,44 @@ async def test_workflow_cancels_single_closed_pr_feedback_while_other_pr_stays_o
         result = await asyncio.wait_for(handle.result(), timeout=10)
         assert result == "merged"
         assert harness.terminate_calls == 1
+
+
+async def test_workflow_stops_and_retains_ec2_on_failure_until_retention_expires() -> (
+    None
+):
+    wf_input, _ = _two_repo_workflow_input(circular_id="circ-retain-fail")
+    wf_input.sandbox_retention_seconds = 3600
+
+    async with _run_with_workers(
+        wf_input,
+        [],
+        workflow_id="wf-retain-fail",
+        pipeline_error=RuntimeError("boom"),
+    ) as (env, handle, harness):
+        assert "status:failed" in harness.events
+        assert not harness.terminated_event.is_set()
+
+        await env.sleep(timedelta(seconds=3601))
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert harness.terminated_event.is_set()
+        assert harness.events.index("status:failed") < harness.events.index("stop_ec2")
+        assert harness.events.index("stop_ec2") < harness.events.index("terminate_ec2")
+
+
+async def test_workflow_early_terminate_signal_during_retention_window() -> None:
+    wf_input, _ = _two_repo_workflow_input(circular_id="circ-retain-early-term")
+    wf_input.sandbox_retention_seconds = 86400
+
+    async with _run_with_workers(
+        wf_input,
+        [],
+        workflow_id="wf-retain-early-term",
+    ) as (_env, handle, harness):
+        assert not harness.terminated_event.is_set()
+
+        await handle.signal(CircularImplementationWorkflow.terminate_sandbox)
+        result = await handle.result()
+        assert result == "awaiting_review"
+        assert harness.terminated_event.is_set()
+        assert harness.events.index("stop_ec2") < harness.events.index("terminate_ec2")

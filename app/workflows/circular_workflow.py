@@ -48,13 +48,14 @@ class CircularImplementationWorkflow:
     1. Provision an isolated EC2 sandbox
     2. Dispatch agent pipeline on the sandbox's per-task Temporal queue
     3. Wait for GitHub PR review feedback / merge signals across all opened PRs (stopping EC2 while idle)
-    4. Always terminate the EC2 sandbox on completion or failure
+    4. Stop the EC2 sandbox on completion/failure and terminate it after the configured retention period
     """
 
     def __init__(self) -> None:
         self._pending_feedback: deque[PrReviewFeedbackSignal] = deque()
         self._repo_prs: dict[str, RepoPrState] = {}
         self._terminate_requested: bool = False
+        self._sandbox_stopped: bool = False
 
     @workflow.signal
     def pr_review_feedback(self, signal: PrReviewFeedbackSignal) -> None:
@@ -190,6 +191,70 @@ class CircularImplementationWorkflow:
                 return
             raise
 
+    async def _stop_sandbox(
+        self, instance_id: str, circular_id: str, retry_policy: RetryPolicy
+    ) -> None:
+        if self._sandbox_stopped:
+            return
+        await workflow.execute_activity(
+            "stop_sandbox_ec2",
+            args=[instance_id, circular_id],
+            start_to_close_timeout=timedelta(minutes=3),
+            retry_policy=retry_policy,
+        )
+        self._sandbox_stopped = True
+
+    async def _start_sandbox(
+        self, instance_id: str, circular_id: str, retry_policy: RetryPolicy
+    ) -> None:
+        if not self._sandbox_stopped:
+            return
+        await workflow.execute_activity(
+            "start_sandbox_ec2",
+            args=[instance_id, circular_id],
+            start_to_close_timeout=timedelta(minutes=5),
+            heartbeat_timeout=timedelta(seconds=30),
+            retry_policy=retry_policy,
+        )
+        self._sandbox_stopped = False
+
+    async def _retire_sandbox(
+        self,
+        instance_id: str,
+        payload: CircularWorkflowInput,
+        retry_policy: RetryPolicy,
+    ) -> None:
+        """Stops the sandbox for the retention window if configured, then always terminates it."""
+        try:
+            if (
+                payload.sandbox_retention_seconds > 0
+                and not self._terminate_requested
+            ):
+                try:
+                    await self._stop_sandbox(
+                        instance_id, payload.circular_id, retry_policy
+                    )
+                    await workflow.wait_condition(
+                        lambda: self._terminate_requested,
+                        timeout=timedelta(
+                            seconds=payload.sandbox_retention_seconds
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                except Exception:
+                    workflow.logger.warning(
+                        "Retention stop/wait failed for circular_id=%s; proceeding to terminate",
+                        payload.circular_id,
+                        exc_info=True,
+                    )
+        finally:
+            await workflow.execute_activity(
+                "terminate_sandbox_ec2",
+                args=[instance_id, payload.circular_id],
+                start_to_close_timeout=timedelta(minutes=5),
+                retry_policy=retry_policy,
+            )
     async def _wait_for_pr_review_cycle(
         self,
         payload: CircularWorkflowInput,
@@ -203,7 +268,6 @@ class CircularImplementationWorkflow:
             days=payload.pr_review_timeout_days
         )
         current_db_status = initial_status
-        sandbox_stopped = False
         timed_out = False
 
         while not self._all_prs_closed() and not self._terminate_requested:
@@ -216,14 +280,10 @@ class CircularImplementationWorkflow:
 
             feedback = self._pop_open_feedback()
             if feedback is None:
-                if payload.stop_on_pr_wait and not sandbox_stopped:
-                    await workflow.execute_activity(
-                        "stop_sandbox_ec2",
-                        args=[instance_id, payload.circular_id],
-                        start_to_close_timeout=timedelta(minutes=3),
-                        retry_policy=retry_policy,
+                if payload.stop_on_pr_wait and not self._sandbox_stopped:
+                    await self._stop_sandbox(
+                        instance_id, payload.circular_id, retry_policy
                     )
-                    sandbox_stopped = True
                     continue
 
                 remaining = review_deadline - workflow.now()
@@ -247,15 +307,10 @@ class CircularImplementationWorkflow:
                     break
                 continue
 
-            if sandbox_stopped:
-                await workflow.execute_activity(
-                    "start_sandbox_ec2",
-                    args=[instance_id, payload.circular_id],
-                    start_to_close_timeout=timedelta(minutes=5),
-                    heartbeat_timeout=timedelta(seconds=30),
-                    retry_policy=retry_policy,
+            if self._sandbox_stopped:
+                await self._start_sandbox(
+                    instance_id, payload.circular_id, retry_policy
                 )
-                sandbox_stopped = False
                 if self._all_prs_closed() or self._terminate_requested:
                     break
                 if not self._is_feedback_for_open_pr(feedback):
@@ -279,7 +334,7 @@ class CircularImplementationWorkflow:
         try:
             await self._update_status(payload.circular_id, "processing", default_retry)
 
-            sandbox_info = await workflow.execute_activity(
+            provisioned: ProvisionSandboxResult = await workflow.execute_activity(
                 "provision_sandbox_ec2",
                 ProvisionSandboxInput(
                     circular_id=payload.circular_id,
@@ -293,10 +348,11 @@ class CircularImplementationWorkflow:
                 start_to_close_timeout=timedelta(minutes=2),
                 retry_policy=default_retry,
             )
+            sandbox_info = provisioned
 
             await workflow.execute_activity(
                 "wait_for_ec2_running",
-                args=[sandbox_info.instance_id, payload.circular_id],
+                args=[provisioned.instance_id, payload.circular_id],
                 start_to_close_timeout=timedelta(seconds=payload.boot_timeout_seconds),
                 heartbeat_timeout=timedelta(seconds=30),
                 retry_policy=default_retry,
@@ -336,14 +392,14 @@ class CircularImplementationWorkflow:
             await self._update_status(payload.circular_id, next_status, default_retry)
 
             # If no PRs were opened (e.g. Maker-Checker DB parameter proposals only),
-            # terminate the EC2 sandbox immediately instead of waiting for GitHub webhooks.
+            # skip the GitHub PR review wait.
             if not pr_results:
                 final_status = "awaiting_review"
                 return final_status
 
             final_status = await self._wait_for_pr_review_cycle(
                 payload,
-                instance_id=sandbox_info.instance_id,
+                instance_id=provisioned.instance_id,
                 initial_status=next_status,
                 retry_policy=default_retry,
             )
@@ -353,16 +409,15 @@ class CircularImplementationWorkflow:
             error_message = str(exc)
             raise
         finally:
-            if sandbox_info is not None:
-                await workflow.execute_activity(
-                    "terminate_sandbox_ec2",
-                    args=[sandbox_info.instance_id, payload.circular_id],
-                    start_to_close_timeout=timedelta(minutes=5),
-                    retry_policy=default_retry,
+            try:
+                await self._update_status(
+                    payload.circular_id,
+                    final_status,
+                    default_retry,
+                    error_message=error_message,
                 )
-            await self._update_status(
-                payload.circular_id,
-                final_status,
-                default_retry,
-                error_message=error_message,
-            )
+            finally:
+                if sandbox_info is not None:
+                    await self._retire_sandbox(
+                        sandbox_info.instance_id, payload, default_retry
+                    )

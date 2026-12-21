@@ -253,6 +253,9 @@ class Settings(BaseSettings):
     TEMPORAL_PR_REVIEW_TIMEOUT_DAYS: int = (
         14  # Max days workflow waits for PR merge/close before terminating EC2
     )
+    TEMPORAL_SANDBOX_RETENTION_SECONDS: int = (
+        86400  # Seconds to keep EC2 stopped for debugging before terminating (0 = immediate)
+    )
 
     # OpenTelemetry Observability (OTLP http/protobuf traces)
     OTEL_ENABLED: bool = False
