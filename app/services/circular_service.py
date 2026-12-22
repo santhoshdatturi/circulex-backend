@@ -3,7 +3,6 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,8 +31,7 @@ from app.models.circular import (
 )
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
-from app.models.sandbox import SandboxInstance
-from app.services import sandbox_service, storage_service
+from app.services import sandbox_service, storage_service, usage_service
 
 logger = logging.getLogger(__name__)
 
@@ -288,11 +286,11 @@ async def delete_circular(
                     code=ErrorCode.WORKFLOW_UNAVAILABLE,
                 ) from exc
 
-    await db.execute(
-        sa_delete(SandboxInstance).where(
-            col(SandboxInstance.circular_id) == circular_id,
-            col(SandboxInstance.team_id) == team_id,
-        )
+    await usage_service.detach_circular_billing_records(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        circular_title=circular.title,
     )
 
     file_id = circular.file_id

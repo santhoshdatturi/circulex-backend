@@ -4,8 +4,9 @@ import logging
 from temporalio.worker import Worker
 
 from app.core.config import settings
+from app.core.pricing import load_pricing_catalog
 from app.core.telemetry import setup_telemetry, shutdown_telemetry
-from app.infrastructure.database import engine
+from app.infrastructure.database import async_session_factory, engine
 from app.infrastructure.providers.temporal import get_temporal_client
 from app.workflows.activities import (
     provision_sandbox_ec2,
@@ -26,6 +27,8 @@ async def run_worker() -> None:
     setup_telemetry(service_name="circulex-temporal-worker", db_engine=engine)
     logging.basicConfig(level=logging.INFO)
     settings.validate_production()
+    async with async_session_factory() as session:
+        await load_pricing_catalog(session)
     client = await get_temporal_client()
     worker = Worker(
         client,

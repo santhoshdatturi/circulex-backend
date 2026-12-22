@@ -10,7 +10,8 @@ from app.models.sandbox import (
     SandboxGitHubTokensResponse,
     SandboxMcpServersResponse,
 )
-from app.services import sandbox_service
+from app.models.usage import SandboxUsageIngestRequest, SandboxUsageIngestResponse
+from app.services import sandbox_service, usage_service
 
 router = APIRouter(
     prefix="/internal/sandboxes",
@@ -52,3 +53,32 @@ async def get_sandbox_mcp_servers(
         team_id=team_id,
     )
     return SandboxMcpServersResponse(circular_id=circular_id, servers=servers)
+
+
+@router.post("/{circular_id}/usage", response_model=SandboxUsageIngestResponse)
+async def ingest_sandbox_ai_usage(
+    circular_id: UUID,
+    payload: SandboxUsageIngestRequest,
+    team_id: Annotated[str, Depends(get_sandbox_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxUsageIngestResponse:
+    """
+    Idempotently ingests AI token usage events reported by an active EC2 sandbox
+    authenticated via its SANDBOX_API_JWT.
+    """
+    await sandbox_service.require_active_sandbox(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    recorded, duplicates = await usage_service.ingest_ai_usage_events(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        events=payload.events,
+    )
+    return SandboxUsageIngestResponse(
+        circular_id=circular_id,
+        recorded_count=recorded,
+        duplicate_count=duplicates,
+    )

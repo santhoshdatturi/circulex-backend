@@ -265,18 +265,36 @@ def verify_github_webhook(
     return data
 
 
-def verify_cleanup_webhook(authorization: Optional[str]) -> None:
-    """Verifies a Bearer-authenticated scheduled cleanup webhook request."""
-    secret = settings.CLEANUP_WEBHOOK_SECRET
+def _verify_bearer_secret(
+    authorization: Optional[str], *, secret: str, missing_msg: str, label: str
+) -> None:
     if not secret:
-        raise RuntimeError("Cleanup webhook secret is not configured.")
-
+        raise RuntimeError(missing_msg)
     if not authorization or not authorization.startswith("Bearer "):
-        raise ValueError("Missing or invalid cleanup webhook authorization.")
-
+        raise ValueError(f"Missing or invalid {label} authorization.")
     token = authorization.removeprefix("Bearer ").strip()
     if not token or not hmac.compare_digest(token, secret):
-        raise ValueError("Invalid cleanup webhook authorization.")
+        raise ValueError(f"Invalid {label} authorization.")
+
+
+def verify_cleanup_webhook(authorization: Optional[str]) -> None:
+    """Verifies a Bearer-authenticated scheduled cleanup webhook request."""
+    _verify_bearer_secret(
+        authorization,
+        secret=settings.CLEANUP_WEBHOOK_SECRET,
+        missing_msg="Cleanup webhook secret is not configured.",
+        label="cleanup webhook",
+    )
+
+
+def verify_pricing_admin(authorization: Optional[str]) -> None:
+    """Verifies a Bearer-authenticated ops pricing administration request."""
+    _verify_bearer_secret(
+        authorization,
+        secret=settings.PRICING_ADMIN_SECRET.strip(),
+        missing_msg="PRICING_ADMIN_SECRET is not configured.",
+        label="pricing admin",
+    )
 
 
 _DEV_ENVS = ("development", "local", "test")

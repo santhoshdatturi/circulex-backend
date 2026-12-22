@@ -1,14 +1,22 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
-from typing import Optional
+from typing import TYPE_CHECKING, List, Optional
 from uuid import UUID, uuid4
 
+import sqlalchemy as sa
 from pydantic import BaseModel
 from pydantic import Field as PydanticField
-from sqlmodel import Field, SQLModel
+from sqlalchemy import Column, ForeignKey, Numeric, String
+from sqlmodel import Field, Relationship, SQLModel
 
 from app.models.common import check_enum
 from app.models.mcp import McpTransport
+
+if TYPE_CHECKING:
+    from app.models.circular import RegulatoryCircular
+    from app.models.team import Team
+    from app.models.usage import SandboxComputeInterval
 
 
 class SandboxStatus(StrEnum):
@@ -24,13 +32,26 @@ class SandboxInstance(SQLModel, table=True):
     __tablename__ = "sandbox_instances"
 
     id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
-    team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
-    circular_id: UUID = Field(
-        foreign_key="regulatory_circulars.id",
-        unique=True,
-        index=True,
-        nullable=False,
+    team_id: str = Field(
+        sa_column=Column(
+            String,
+            ForeignKey("teams.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False,
+        )
     )
+    circular_id: Optional[UUID] = Field(
+        default=None,
+        sa_column=Column(
+            sa.Uuid,
+            ForeignKey("regulatory_circulars.id", ondelete="SET NULL"),
+            index=True,
+            nullable=True,
+        ),
+    )
+    billing_circular_id: UUID = Field(index=True, nullable=False)
+    circular_title: Optional[str] = Field(default=None, max_length=255)
+    attempt_number: int = Field(default=1, nullable=False)
     ec2_instance_id: Optional[str] = Field(default=None, index=True, max_length=64)
     instance_type: str = Field(default="t3.medium", max_length=40)
     ami_id: Optional[str] = Field(default=None, max_length=64)
@@ -45,14 +66,31 @@ class SandboxInstance(SQLModel, table=True):
         ),
     )
     last_error: Optional[str] = Field(default=None, max_length=2000)
+    ebs_volume_gb: int = Field(default=30, nullable=False)
+    ebs_volume_type: str = Field(default="gp3", max_length=16)
+    ebs_hourly_rate_usd: Decimal = Field(
+        default=Decimal("0.000000"),
+        sa_column=Column(Numeric(12, 6), nullable=False, default=Decimal("0.000000")),
+    )
+    ebs_cost_usd: Decimal = Field(
+        default=Decimal("0.000000"),
+        sa_column=Column(Numeric(14, 6), nullable=False, default=Decimal("0.000000")),
+    )
+    settled_at: Optional[datetime] = Field(default=None, nullable=True, index=True)
     provisioned_at: Optional[datetime] = Field(default=None, nullable=True)
-    stopped_at: Optional[datetime] = Field(default=None, nullable=True)
     terminated_at: Optional[datetime] = Field(default=None, nullable=True)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
     updated_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
+    )
+
+    team: Optional["Team"] = Relationship(back_populates="sandboxes")
+    circular: Optional["RegulatoryCircular"] = Relationship(back_populates="sandboxes")
+    compute_intervals: List["SandboxComputeInterval"] = Relationship(
+        back_populates="sandbox",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
 
 

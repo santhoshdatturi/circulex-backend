@@ -70,6 +70,7 @@ async def test_fastapi_sql_dependencies_and_error_tracing(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
+        execution_options={"schema_translate_map": {"pricing": None}},
     )
     async with local_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
@@ -248,6 +249,7 @@ async def test_setup_telemetry_configures_http_otlp_exporter_for_grafana_cloud(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
+        execution_options={"schema_translate_map": {"pricing": None}},
     )
     monkeypatch.setattr(settings, "OTEL_ENABLED", True)
     monkeypatch.setattr(

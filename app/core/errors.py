@@ -28,6 +28,7 @@ class ErrorCode(StrEnum):
     SANDBOX_NOT_FOUND = "sandbox_not_found"
     COMPLIANCE_REPORT_NOT_FOUND = "compliance_report_not_found"
     PROPOSAL_NOT_FOUND = "proposal_not_found"
+    OUTSTANDING_BILLS_EXIST = "outstanding_bills_exist"
     WORKFLOW_UNAVAILABLE = "workflow_unavailable"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"

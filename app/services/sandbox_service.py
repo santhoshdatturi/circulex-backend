@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
@@ -14,6 +15,7 @@ from app.core.errors import (
     Forbidden,
     SandboxNotFound,
 )
+from app.core.pricing import ensure_pricing_fresh, get_ebs_hourly_rate
 from app.core.security import create_sandbox_jwt
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.providers import temporal as temporal_provider
@@ -89,34 +91,41 @@ async def start_circular_sandbox(
     repository_ids: list[UUID] | None = None,
     target_repositories: list[TargetRepositorySpec] | None = None,
 ) -> SandboxInstance:
-    """Creates/updates SandboxInstance and starts the Temporal EC2 lifecycle workflow."""
+    """Creates a new SandboxInstance attempt and starts the Temporal EC2 lifecycle workflow."""
     task_queue = f"sandbox-{circular.id}"
-    sandbox = (
+    max_attempt = (
         await db.execute(
-            select(SandboxInstance).where(
-                col(SandboxInstance.circular_id) == circular.id,
+            select(func.max(SandboxInstance.attempt_number)).where(
+                col(SandboxInstance.billing_circular_id) == circular.id,
                 col(SandboxInstance.team_id) == circular.team_id,
             )
         )
-    ).scalar_one_or_none()
+    ).scalar_one()
+    next_attempt = int(max_attempt or 0) + 1
 
-    if sandbox is None:
-        sandbox = SandboxInstance(
-            team_id=circular.team_id,
-            circular_id=circular.id,
-            instance_type=settings.EC2_SANDBOX_INSTANCE_TYPE,
-            ami_id=settings.EC2_SANDBOX_AMI_ID or None,
+    await ensure_pricing_fresh(db)
+    ebs_gb = settings.EC2_SANDBOX_EBS_VOLUME_GB
+    ebs_type = settings.EC2_SANDBOX_EBS_VOLUME_TYPE
+    sandbox = SandboxInstance(
+        team_id=circular.team_id,
+        circular_id=circular.id,
+        billing_circular_id=circular.id,
+        circular_title=circular.title,
+        attempt_number=next_attempt,
+        instance_type=settings.EC2_SANDBOX_INSTANCE_TYPE,
+        ami_id=settings.EC2_SANDBOX_AMI_ID or None,
+        region=settings.AWS_REGION,
+        ebs_volume_gb=ebs_gb,
+        ebs_volume_type=ebs_type,
+        ebs_hourly_rate_usd=get_ebs_hourly_rate(
+            volume_gb=ebs_gb,
+            volume_type=ebs_type,
             region=settings.AWS_REGION,
-            temporal_task_queue=task_queue,
-            status=SandboxStatus.PROVISIONING,
-        )
-        db.add(sandbox)
-    else:
-        sandbox.status = SandboxStatus.PROVISIONING
-        sandbox.last_error = None
-        sandbox.updated_at = datetime.now(UTC)
-        db.add(sandbox)
-
+        ),
+        temporal_task_queue=task_queue,
+        status=SandboxStatus.PROVISIONING,
+    )
+    db.add(sandbox)
     await db.flush()
 
     target_repos = (
@@ -166,7 +175,7 @@ async def start_circular_sandbox(
     return sandbox
 
 
-async def _require_active_sandbox(
+async def require_active_sandbox(
     db: AsyncSession,
     *,
     circular_id: UUID,
@@ -175,7 +184,7 @@ async def _require_active_sandbox(
     sandbox = await get_sandbox_by_circular(
         db, circular_id=circular_id, team_id=team_id
     )
-    if sandbox.status in _INACTIVE_SANDBOX_STATUSES:
+    if sandbox.circular_id is None or sandbox.status in _INACTIVE_SANDBOX_STATUSES:
         raise Forbidden("Sandbox is no longer active.")
     return sandbox
 
@@ -190,7 +199,7 @@ async def mint_github_tokens_for_sandbox(
     Mints short-lived (1-hour), repository-scoped GitHub installation tokens
     for an active sandbox's target repositories.
     """
-    await _require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
+    await require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
 
     rows = (
         await db.execute(
@@ -251,7 +260,7 @@ async def get_mcp_servers_for_sandbox(
     Loads all active MCP servers for the sandbox's team and resolves their
     outbound authentication headers on demand.
     """
-    await _require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
+    await require_active_sandbox(db, circular_id=circular_id, team_id=team_id)
 
     servers = (
         (
@@ -306,13 +315,22 @@ async def get_sandbox_by_circular(
     team_id: str,
 ) -> SandboxInstance:
     sandbox = (
-        await db.execute(
-            select(SandboxInstance).where(
-                col(SandboxInstance.circular_id) == circular_id,
-                col(SandboxInstance.team_id) == team_id,
+        (
+            await db.execute(
+                select(SandboxInstance)
+                .where(
+                    col(SandboxInstance.billing_circular_id) == circular_id,
+                    col(SandboxInstance.team_id) == team_id,
+                )
+                .order_by(
+                    col(SandboxInstance.attempt_number).desc(),
+                    col(SandboxInstance.created_at).desc(),
+                )
             )
         )
-    ).scalar_one_or_none()
+        .scalars()
+        .first()
+    )
     if sandbox is None:
         raise SandboxNotFound(str(circular_id))
     return sandbox

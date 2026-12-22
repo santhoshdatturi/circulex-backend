@@ -1,7 +1,9 @@
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
@@ -25,6 +27,8 @@ if settings.DATABASE_URL.startswith("postgresql+asyncpg"):
             "max_overflow": 20,
         }
     )
+elif settings.DATABASE_URL.startswith("sqlite"):
+    engine_kwargs["execution_options"] = {"schema_translate_map": {"pricing": None}}
 
 engine: AsyncEngine = create_async_engine(settings.DATABASE_URL, **engine_kwargs)
 
@@ -50,7 +54,14 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
+async def ensure_pricing_schema(conn: AsyncConnection) -> None:
+    """Creates the dedicated `pricing` PostgreSQL schema when using PostgreSQL."""
+    if conn.dialect.name == "postgresql":
+        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS pricing"))
+
+
 async def init_db_schema() -> None:
-    """Creates database tables directly (used primarily for automated test suites)."""
+    """Creates database tables directly (used primarily for test suites & seed CLI)."""
     async with engine.begin() as conn:
+        await ensure_pricing_schema(conn)
         await conn.run_sync(SQLModel.metadata.create_all)

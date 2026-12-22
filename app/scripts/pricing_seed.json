@@ -1,0 +1,52 @@
+{
+  "ec2": [
+    {"region": "*", "instance_type": "*", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.050000", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "c7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.085000", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "m7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.095800", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t3.micro", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.010400", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t3.small", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.020800", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t3.medium", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.041600", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t3.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.083200", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t3a.medium", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.037600", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t8i.micro", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.010400", "min_billable_seconds": 60},
+    {"region": "*", "instance_type": "t8i.small", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.020800", "min_billable_seconds": 60},
+    {"region": "ap-south-1", "instance_type": "t3.micro", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.011200", "min_billable_seconds": 60},
+    {"region": "ap-south-1", "instance_type": "t3.small", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.022400", "min_billable_seconds": 60},
+    {"region": "ap-south-1", "instance_type": "t3.medium", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.044800", "min_billable_seconds": 60},
+    {"region": "ap-south-1", "instance_type": "c7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.091000", "min_billable_seconds": 60},
+    {"region": "ap-south-1", "instance_type": "m7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.102500", "min_billable_seconds": 60},
+    {"region": "ap-south-2", "instance_type": "t3.micro", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.011200", "min_billable_seconds": 60},
+    {"region": "ap-south-2", "instance_type": "t3.small", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.022400", "min_billable_seconds": 60},
+    {"region": "ap-south-2", "instance_type": "t3.medium", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.044800", "min_billable_seconds": 60},
+    {"region": "ap-south-2", "instance_type": "c7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.091000", "min_billable_seconds": 60},
+    {"region": "ap-south-2", "instance_type": "m7i-flex.large", "os_type": "linux", "tenancy": "shared", "hourly_rate_usd": "0.102500", "min_billable_seconds": 60}
+  ],
+  "ebs": [
+    {"region": "*", "volume_type": "*", "gb_month_rate_usd": "0.080000"},
+    {"region": "*", "volume_type": "gp3", "gb_month_rate_usd": "0.080000"},
+    {"region": "*", "volume_type": "gp2", "gb_month_rate_usd": "0.100000"},
+    {"region": "*", "volume_type": "io1", "gb_month_rate_usd": "0.125000"},
+    {"region": "*", "volume_type": "io2", "gb_month_rate_usd": "0.125000"},
+    {"region": "*", "volume_type": "st1", "gb_month_rate_usd": "0.045000"},
+    {"region": "*", "volume_type": "sc1", "gb_month_rate_usd": "0.015000"},
+    {"region": "ap-south-1", "volume_type": "gp3", "gb_month_rate_usd": "0.091200"},
+    {"region": "ap-south-1", "volume_type": "gp2", "gb_month_rate_usd": "0.114000"},
+    {"region": "ap-south-2", "volume_type": "gp3", "gb_month_rate_usd": "0.091200"},
+    {"region": "ap-south-2", "volume_type": "gp2", "gb_month_rate_usd": "0.114000"}
+  ],
+  "ai": [
+    {"provider": "*", "model_id": "*", "input_per_1m_usd": "1.000000", "output_per_1m_usd": "4.000000", "cached_input_per_1m_usd": "0.250000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "openai", "model_id": "gpt-4.1", "input_per_1m_usd": "2.000000", "output_per_1m_usd": "8.000000", "cached_input_per_1m_usd": "0.500000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "openai", "model_id": "gpt-4.1-mini", "input_per_1m_usd": "0.400000", "output_per_1m_usd": "1.600000", "cached_input_per_1m_usd": "0.100000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "openai", "model_id": "gpt-4.1-nano", "input_per_1m_usd": "0.100000", "output_per_1m_usd": "0.400000", "cached_input_per_1m_usd": "0.025000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "openai", "model_id": "gpt-4o", "input_per_1m_usd": "2.500000", "output_per_1m_usd": "10.000000", "cached_input_per_1m_usd": "1.250000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "openai", "model_id": "gpt-4o-mini", "input_per_1m_usd": "0.150000", "output_per_1m_usd": "0.600000", "cached_input_per_1m_usd": "0.075000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "anthropic", "model_id": "claude-sonnet-4", "input_per_1m_usd": "3.000000", "output_per_1m_usd": "15.000000", "cached_input_per_1m_usd": "0.300000", "cache_write_per_1m_usd": "3.750000"},
+    {"provider": "anthropic", "model_id": "claude-3-7-sonnet", "input_per_1m_usd": "3.000000", "output_per_1m_usd": "15.000000", "cached_input_per_1m_usd": "0.300000", "cache_write_per_1m_usd": "3.750000"},
+    {"provider": "anthropic", "model_id": "claude-3-5-haiku", "input_per_1m_usd": "0.800000", "output_per_1m_usd": "4.000000", "cached_input_per_1m_usd": "0.080000", "cache_write_per_1m_usd": "1.000000"},
+    {"provider": "google", "model_id": "gemini-2.5-pro", "input_per_1m_usd": "1.250000", "output_per_1m_usd": "10.000000", "cached_input_per_1m_usd": "0.312500", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "google", "model_id": "gemini-2.5-flash", "input_per_1m_usd": "0.300000", "output_per_1m_usd": "2.500000", "cached_input_per_1m_usd": "0.075000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "google", "model_id": "gemini-2.0-flash", "input_per_1m_usd": "0.100000", "output_per_1m_usd": "0.400000", "cached_input_per_1m_usd": "0.025000", "cache_write_per_1m_usd": "0.000000"},
+    {"provider": "nvidia", "model_id": "nemotron-3.5-lightning-30b-a3b", "input_per_1m_usd": "0.060000", "output_per_1m_usd": "0.160000", "cached_input_per_1m_usd": "0.015000", "cache_write_per_1m_usd": "0.000000"}
+  ]
+}

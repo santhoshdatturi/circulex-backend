@@ -231,6 +231,12 @@ class Settings(BaseSettings):
     MODEL_EXTRACTION: str = ""
     MODEL_CODING: str = ""
 
+    # EC2 EBS defaults & database-backed pricing catalog settings
+    EC2_SANDBOX_EBS_VOLUME_GB: int = 30
+    EC2_SANDBOX_EBS_VOLUME_TYPE: str = "gp3"
+    PRICING_ADMIN_SECRET: str = ""
+    PRICING_CACHE_TTL_SECONDS: int = Field(default=60, ge=1)
+
     # AWS production config sources (activated when ENV=production in OS env or AWS_CONFIG_ENABLED=true)
     AWS_SECRETS_MANAGER_ID: str = "circulex/prod/backend"
     AWS_SSM_CONFIG_PARAM: str = "/circulex/prod/backend"

@@ -621,15 +621,23 @@ async def test_retry_failed_circular_restarts_workflow_and_resets_sandbox(
     assert body["repositories"][0]["status"] == "pending"
     start_wf_mock.assert_awaited_once()
 
-    sandbox = (
-        await db_session.execute(
-            select(SandboxInstance).where(
-                col(SandboxInstance.circular_id) == UUID(circular_id)
+    sandboxes = list(
+        (
+            await db_session.execute(
+                select(SandboxInstance)
+                .where(col(SandboxInstance.billing_circular_id) == UUID(circular_id))
+                .order_by(col(SandboxInstance.attempt_number).asc())
             )
         )
-    ).scalar_one()
-    assert sandbox.status == SandboxStatus.PROVISIONING
-    assert sandbox.last_error is None
+        .scalars()
+        .all()
+    )
+    assert len(sandboxes) == 2
+    assert sandboxes[0].attempt_number == 1
+    assert sandboxes[0].status == SandboxStatus.FAILED
+    assert sandboxes[1].attempt_number == 2
+    assert sandboxes[1].status == SandboxStatus.PROVISIONING
+    assert sandboxes[1].last_error is None
 
 
 async def test_sandbox_mcp_servers_endpoint_returns_active_team_servers(

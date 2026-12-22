@@ -8,6 +8,8 @@ if TYPE_CHECKING:
     from app.models.file import StoredFile
     from app.models.github import ConnectedRepository, GitHubInstallation
     from app.models.mcp import McpServer
+    from app.models.sandbox import SandboxInstance
+    from app.models.usage import AiUsageEvent, SandboxComputeInterval
 
 
 class Team(SQLModel, table=True):
@@ -42,6 +44,18 @@ class Team(SQLModel, table=True):
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
     mcp_servers: List["McpServer"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    sandboxes: List["SandboxInstance"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    compute_intervals: List["SandboxComputeInterval"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    ai_usage_events: List["AiUsageEvent"] = Relationship(
         back_populates="team",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )

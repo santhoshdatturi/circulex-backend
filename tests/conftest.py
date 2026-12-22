@@ -9,11 +9,13 @@ from sqlmodel import SQLModel
 from sqlmodel.pool import StaticPool
 
 import app.models  # noqa: F401
+from app.core.pricing import clear_pricing_catalog, load_pricing_catalog
 from app.infrastructure.database import get_db_session
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.providers import temporal as temporal_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.main import app as fastapi_app
+from app.scripts.seed_pricing import seed_pricing_tables
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -21,6 +23,7 @@ test_engine = create_async_engine(
     TEST_DATABASE_URL,
     connect_args={"check_same_thread": False},
     poolclass=StaticPool,
+    execution_options={"schema_translate_map": {"pricing": None}},
 )
 
 
@@ -42,9 +45,15 @@ test_async_session_factory = async_sessionmaker(
 
 @pytest.fixture(autouse=True)
 async def setup_test_db() -> AsyncGenerator[None, None]:
+    clear_pricing_catalog()
     async with test_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+    async with test_async_session_factory() as session:
+        await seed_pricing_tables(session)
+        await session.commit()
+        await load_pricing_catalog(session)
     yield
+    clear_pricing_catalog()
     async with test_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.drop_all)
 

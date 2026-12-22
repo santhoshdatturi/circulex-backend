@@ -5,8 +5,9 @@ Deploys circulex-backend to the circulex-backend-prod EC2 instance via AWS SSM.
 .DESCRIPTION
 Fetches origin/main and hard-resets the remote repository at /opt/circulex/circulex-backend
 so force pushes deploy cleanly, syncs dependencies with uv, applies Alembic database
-migrations using DATABASE_URL_UNPOOLED (via ENV=production AWS config), restarts
-circulex-api and circulex-worker, verifies systemd status, and checks /health.
+migrations using DATABASE_URL_UNPOOLED (via ENV=production AWS config), seeds missing
+baseline pricing catalog rows, restarts circulex-api and circulex-worker, verifies
+systemd status, and checks /health.
 
 .PARAMETER InstanceId
 Target EC2 instance ID. Defaults to i-0333fd079f9226ecb (circulex-backend-prod).
@@ -125,6 +126,8 @@ $remoteCommands = @(
     "else",
     "  echo '==> Skipping database migrations (-SkipMigrations)'",
     "fi",
+    "echo '==> Seeding missing baseline pricing catalog rows...'",
+    "run_ubuntu `"cd '`$REPO_DIR' && ENV=production AWS_REGION='`$AWS_REGION' '`$UV_BIN' run python -m app.scripts.seed_pricing`"",
     "echo '==> Restarting circulex-api and circulex-worker...'",
     "systemctl restart circulex-api circulex-worker",
     "echo '==> Service status:'",

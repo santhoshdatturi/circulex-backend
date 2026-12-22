@@ -8,14 +8,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from app.core.errors import ConflictError, ErrorCode
 from app.core.security import fetch_clerk_team_profile, fetch_clerk_user_profile
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
+from app.models.circular import CircularRepository, RegulatoryCircular
 from app.models.file import StoredFile
 from app.models.github import GitHubInstallation
 from app.models.team import Team
 from app.models.user import User
+from app.services import usage_service
 
 logger = logging.getLogger(__name__)
 
@@ -215,12 +218,22 @@ async def upsert_team_from_webhook(db: AsyncSession, data: dict[str, Any]) -> No
 
 
 async def delete_team_from_webhook(db: AsyncSession, team_id: str) -> None:
-    """Cleans up GitHub installations, S3 objects, and the Team record on Clerk org deletion."""
+    """
+    Refuses deletion if the team has any outstanding usage bills; otherwise cleans up
+    GitHub installations, S3 objects, and cascades deletion of the Team and all usage records.
+    """
     team = (
         await db.execute(select(Team).where(col(Team.id) == team_id))
     ).scalar_one_or_none()
     if team is None:
         return
+
+    if await usage_service.has_outstanding_bills(db, team_id=team_id):
+        raise ConflictError(
+            "Cannot delete team while outstanding usage bills exist.",
+            code=ErrorCode.OUTSTANDING_BILLS_EXIST,
+            context={"team_id": team_id},
+        )
 
     installations = list(
         (
@@ -261,6 +274,14 @@ async def delete_team_from_webhook(db: AsyncSession, team_id: str) -> None:
                 scope,
             )
 
+    # Delete child billing & circular records before StoredFile/Team to satisfy strict FKs
+    await usage_service.delete_team_billing_records(db, team_id=team_id)
+    await db.execute(
+        sa_delete(CircularRepository).where(col(CircularRepository.team_id) == team_id)
+    )
+    await db.execute(
+        sa_delete(RegulatoryCircular).where(col(RegulatoryCircular.team_id) == team_id)
+    )
     await db.delete(team)
     await db.flush()
 

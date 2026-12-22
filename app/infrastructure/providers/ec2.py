@@ -265,8 +265,8 @@ async def provision_sandbox_instance(
             {
                 "DeviceName": "/dev/sda1",
                 "Ebs": {
-                    "VolumeSize": 30,
-                    "VolumeType": "gp3",
+                    "VolumeSize": settings.EC2_SANDBOX_EBS_VOLUME_GB,
+                    "VolumeType": settings.EC2_SANDBOX_EBS_VOLUME_TYPE,
                     "DeleteOnTermination": True,
                     "Encrypted": True,
                 },
@@ -313,6 +313,8 @@ async def provision_sandbox_instance(
         "instance_type": instance.get("InstanceType", chosen_type),
         "ami_id": instance.get("ImageId", settings.EC2_SANDBOX_AMI_ID or None),
         "region": settings.AWS_REGION,
+        "ebs_volume_gb": settings.EC2_SANDBOX_EBS_VOLUME_GB,
+        "ebs_volume_type": settings.EC2_SANDBOX_EBS_VOLUME_TYPE,
         "state": instance.get("State", {}).get("Name", "pending"),
     }
 

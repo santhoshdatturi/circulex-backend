@@ -21,7 +21,8 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Deploy ${REPO_DIR} at ${REMOTE}/${BRANCH} HEAD (handles force pushes), run Alembic
-database migrations against DATABASE_URL_UNPOOLED, and restart services.
+database migrations against DATABASE_URL_UNPOOLED, seed baseline pricing rows,
+and restart services.
 
 Options:
   --skip-migrations   Skip 'uv run alembic upgrade head'
@@ -121,6 +122,9 @@ if [[ "$SKIP_MIGRATIONS" != "true" ]]; then
 else
     echo "==> Skipping database migrations (--skip-migrations)"
 fi
+
+echo "==> Seeding missing baseline pricing catalog rows"
+run_as_app_user "cd '${REPO_DIR}' && ENV=production AWS_REGION='${AWS_REGION}' '${UV_BIN}' run python -m app.scripts.seed_pricing"
 
 echo "==> Restarting systemd services: ${SERVICES[*]}"
 run_privileged systemctl restart "${SERVICES[@]}"

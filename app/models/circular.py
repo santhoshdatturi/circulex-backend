@@ -12,6 +12,7 @@ from app.models.file import StoredFile
 
 if TYPE_CHECKING:
     from app.models.github import ConnectedRepository
+    from app.models.sandbox import SandboxInstance
     from app.models.team import Team
 
 
@@ -69,6 +70,10 @@ class RegulatoryCircular(CircularBase, table=True):
     repositories: List["CircularRepository"] = Relationship(
         back_populates="circular",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    sandboxes: List["SandboxInstance"] = Relationship(
+        back_populates="circular",
+        sa_relationship_kwargs={"passive_deletes": True},
     )
 
 

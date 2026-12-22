@@ -1,16 +1,21 @@
 from typing import Annotated, Any, Dict, Optional
 from uuid import UUID
 
-from fastapi import Depends
+from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.constants import TeamRole
 from app.core.errors import (
     AuthenticationRequired,
+    DependencyUnavailable,
     Forbidden,
     InvalidAuthenticationToken,
 )
-from app.core.security import verify_clerk_token, verify_sandbox_jwt
+from app.core.security import (
+    verify_clerk_token,
+    verify_pricing_admin,
+    verify_sandbox_jwt,
+)
 from app.core.telemetry import set_span_attributes
 
 security = HTTPBearer(auto_error=False)
@@ -125,3 +130,17 @@ async def get_sandbox_team_id(
         }
     )
     return team_id
+
+
+async def require_pricing_admin(
+    authorization: Annotated[Optional[str], Header()] = None,
+) -> None:
+    """Enforces ops Bearer token authentication via PRICING_ADMIN_SECRET."""
+    if not authorization:
+        raise AuthenticationRequired()
+    try:
+        verify_pricing_admin(authorization)
+    except RuntimeError as exc:
+        raise DependencyUnavailable(str(exc)) from exc
+    except ValueError as exc:
+        raise InvalidAuthenticationToken(str(exc)) from exc

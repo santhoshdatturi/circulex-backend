@@ -7,12 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.error_handlers import register_error_handlers
 from app.api.router import api_router
 from app.core.config import settings
+from app.core.pricing import load_pricing_catalog
 from app.core.telemetry import (
     instrument_fastapi_app,
     setup_telemetry,
     shutdown_telemetry,
 )
-from app.infrastructure.database import engine
+from app.infrastructure.database import async_session_factory, engine
 from app.infrastructure.providers.s3 import close_s3_client, init_s3_client
 from app.infrastructure.providers.temporal import (
     close_temporal_client,
@@ -23,6 +24,8 @@ from app.infrastructure.providers.temporal import (
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     settings.validate_production()
+    async with async_session_factory() as session:
+        await load_pricing_catalog(session)
     await init_s3_client()
     await init_temporal_client()
     try:

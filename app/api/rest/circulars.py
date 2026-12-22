@@ -14,7 +14,7 @@ from app.api.dependencies import (
     require_team_reviewer,
 )
 from app.core.constants import TeamRole
-from app.core.errors import CircularNotFound, SandboxNotFound
+from app.core.errors import CircularNotFound
 from app.infrastructure.database import get_db_session
 from app.models.circular import (
     CircularCreate,
@@ -31,7 +31,13 @@ from app.models.compliance_report import (
     ParameterProposalView,
 )
 from app.models.sandbox import SandboxInstance
-from app.services import circular_service, compliance_report_service
+from app.models.usage import CircularUsageResponse
+from app.services import (
+    circular_service,
+    compliance_report_service,
+    sandbox_service,
+    usage_service,
+)
 
 router = APIRouter(
     prefix="/circulars",
@@ -158,17 +164,23 @@ async def get_circular_sandbox(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> SandboxInstance:
     """Returns read-only EC2 sandbox status and metadata for a regulatory circular."""
-    sandbox = (
-        await db.execute(
-            select(SandboxInstance).where(
-                col(SandboxInstance.circular_id) == circular_id,
-                col(SandboxInstance.team_id) == team_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if sandbox is None:
-        raise SandboxNotFound(str(circular_id))
-    return sandbox
+    return await sandbox_service.get_sandbox_by_circular(
+        db, circular_id=circular_id, team_id=team_id
+    )
+
+
+@router.get("/{circular_id}/usage", response_model=CircularUsageResponse)
+async def get_circular_usage(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_current_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> CircularUsageResponse:
+    """Returns EC2 (compute + EBS) and AI usage billing breakdown for a circular."""
+    return await usage_service.get_circular_usage(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
 
 
 @router.get("/{circular_id}/report", response_model=ComplianceReportRead)
