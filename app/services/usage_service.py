@@ -28,14 +28,10 @@ from app.models.sandbox import SandboxInstance, SandboxStatus
 from app.models.usage import (
     AiUsageBreakdown,
     AiUsageEvent,
-    AiUsageModelSummary,
-    AiUsageStageSummary,
     CircularBillingSummaryItem,
     CircularUsageResponse,
-    ComputeIntervalRead,
     Ec2UsageBreakdown,
     SandboxAiUsageItem,
-    SandboxBillingRead,
     SandboxComputeInterval,
     SettleTeamBillsResponse,
     TeamUsageSummaryResponse,
@@ -384,16 +380,14 @@ def _build_ec2_breakdown(
     *,
     now: datetime,
 ) -> tuple[Ec2UsageBreakdown, Decimal, Decimal]:
-    intervals_by_sandbox: dict[UUID, list[ComputeIntervalRead]] = defaultdict(list)
-    interval_reads: list[ComputeIntervalRead] = []
     total_compute_seconds = 0
     total_billable_seconds = 0
     compute_cost = _ZERO
     settled_cost = _ZERO
     outstanding_cost = _ZERO
 
-    for iv in sorted(intervals, key=lambda row: row.started_at):
-        dur_s, bill_s, rate, cost, is_live = _effective_interval_metrics(iv, now=now)
+    for iv in intervals:
+        dur_s, bill_s, _, cost, _ = _effective_interval_metrics(iv, now=now)
         total_compute_seconds += dur_s
         total_billable_seconds += bill_s
         compute_cost += cost
@@ -402,27 +396,8 @@ def _build_ec2_breakdown(
         else:
             outstanding_cost += cost
 
-        read_iv = ComputeIntervalRead(
-            id=iv.id,
-            sandbox_id=iv.sandbox_id,
-            ec2_instance_id=iv.ec2_instance_id,
-            instance_type=iv.instance_type,
-            region=iv.region,
-            started_at=iv.started_at,
-            ended_at=iv.ended_at,
-            duration_seconds=dur_s,
-            billable_seconds=bill_s,
-            hourly_rate_usd=rate,
-            estimated_cost_usd=cost,
-            is_live=is_live,
-            settled_at=iv.settled_at,
-        )
-        intervals_by_sandbox[iv.sandbox_id].append(read_iv)
-        interval_reads.append(read_iv)
-
     ebs_cost = _ZERO
-    sandbox_reads: list[SandboxBillingRead] = []
-    for sb in sorted(sandboxes, key=lambda row: (row.attempt_number, row.created_at)):
+    for sb in sandboxes:
         sb_ebs = _effective_ebs_cost(sb, now=now)
         ebs_cost += sb_ebs
         if sb.settled_at is not None:
@@ -430,37 +405,12 @@ def _build_ec2_breakdown(
         else:
             outstanding_cost += sb_ebs
 
-        sb_intervals = intervals_by_sandbox.get(sb.id, [])
-        sandbox_reads.append(
-            SandboxBillingRead(
-                sandbox_id=sb.id,
-                attempt_number=sb.attempt_number,
-                ec2_instance_id=sb.ec2_instance_id,
-                instance_type=sb.instance_type,
-                region=sb.region,
-                status=str(sb.status),
-                ebs_volume_gb=sb.ebs_volume_gb,
-                ebs_volume_type=sb.ebs_volume_type,
-                ebs_cost_usd=sb_ebs,
-                compute_cost_usd=sum(
-                    (i.estimated_cost_usd for i in sb_intervals), start=_ZERO
-                ),
-                active_seconds=sum(i.duration_seconds for i in sb_intervals),
-                billable_seconds=sum(i.billable_seconds for i in sb_intervals),
-                provisioned_at=sb.provisioned_at,
-                terminated_at=sb.terminated_at,
-                settled_at=sb.settled_at,
-            )
-        )
-
     breakdown = Ec2UsageBreakdown(
         total_compute_seconds=total_compute_seconds,
         total_billable_seconds=total_billable_seconds,
         compute_cost_usd=compute_cost,
         ebs_cost_usd=ebs_cost,
         total_ec2_cost_usd=compute_cost + ebs_cost,
-        sandboxes=sandbox_reads,
-        intervals=interval_reads,
     )
     return breakdown, settled_cost, outstanding_cost
 
@@ -468,10 +418,6 @@ def _build_ec2_breakdown(
 def _build_ai_breakdown(
     ai_events: list[AiUsageEvent],
 ) -> tuple[AiUsageBreakdown, Decimal, Decimal]:
-    by_stage_map: dict[tuple[str, str], _AiUsageAccumulator] = defaultdict(
-        _AiUsageAccumulator
-    )
-    by_model_map: dict[str, _AiUsageAccumulator] = defaultdict(_AiUsageAccumulator)
     total_input = 0
     total_output = 0
     total_cached = 0
@@ -490,8 +436,6 @@ def _build_ai_breakdown(
             settled_cost += ev.estimated_cost_usd
         else:
             outstanding_cost += ev.estimated_cost_usd
-        by_stage_map[(ev.pipeline_phase, ev.stage)].add(ev)
-        by_model_map[ev.model_id].add(ev)
 
     breakdown = AiUsageBreakdown(
         total_calls=len(ai_events),
@@ -500,31 +444,6 @@ def _build_ai_breakdown(
         total_cached_input_tokens=total_cached,
         total_tokens=total_tokens,
         total_ai_cost_usd=ai_cost,
-        by_stage=[
-            AiUsageStageSummary(
-                pipeline_phase=phase,
-                stage=stage,
-                calls=acc.calls,
-                input_tokens=acc.input_tokens,
-                output_tokens=acc.output_tokens,
-                cached_input_tokens=acc.cached_input_tokens,
-                total_tokens=acc.total_tokens,
-                estimated_cost_usd=acc.estimated_cost_usd,
-            )
-            for (phase, stage), acc in sorted(by_stage_map.items())
-        ],
-        by_model=[
-            AiUsageModelSummary(
-                model_id=model_id,
-                calls=acc.calls,
-                input_tokens=acc.input_tokens,
-                output_tokens=acc.output_tokens,
-                cached_input_tokens=acc.cached_input_tokens,
-                total_tokens=acc.total_tokens,
-                estimated_cost_usd=acc.estimated_cost_usd,
-            )
-            for model_id, acc in sorted(by_model_map.items())
-        ],
     )
     return breakdown, settled_cost, outstanding_cost
 

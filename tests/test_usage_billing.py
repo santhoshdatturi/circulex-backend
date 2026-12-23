@@ -244,7 +244,10 @@ async def test_ec2_compute_intervals_ebs_and_ai_usage_lifecycle(
     assert usage["circular_id"] == circular_id
     assert usage["circular_deleted"] is False
     assert usage["circular_title"] == "Capital Adequacy Circular"
-    assert len(usage["ec2"]["intervals"]) == 2
+    assert "intervals" not in usage["ec2"]
+    assert "sandboxes" not in usage["ec2"]
+    assert "by_stage" not in usage["ai"]
+    assert "by_model" not in usage["ai"]
     assert Decimal(usage["ec2"]["compute_cost_usd"]) > Decimal(0)
     assert Decimal(usage["ec2"]["ebs_cost_usd"]) > Decimal(0)
     assert usage["ai"]["total_calls"] == 2

@@ -164,69 +164,12 @@ class SandboxUsageIngestResponse(BaseModel):
     duplicate_count: int
 
 
-class ComputeIntervalRead(BaseModel):
-    id: UUID
-    sandbox_id: UUID
-    ec2_instance_id: Optional[str] = None
-    instance_type: str
-    region: str
-    started_at: datetime
-    ended_at: Optional[datetime] = None
-    duration_seconds: int
-    billable_seconds: int
-    hourly_rate_usd: Decimal
-    estimated_cost_usd: Decimal
-    is_live: bool
-    settled_at: Optional[datetime] = None
-
-
-class SandboxBillingRead(BaseModel):
-    sandbox_id: UUID
-    attempt_number: int
-    ec2_instance_id: Optional[str] = None
-    instance_type: str
-    region: str
-    status: str
-    ebs_volume_gb: int
-    ebs_volume_type: str
-    ebs_cost_usd: Decimal
-    compute_cost_usd: Decimal
-    active_seconds: int
-    billable_seconds: int
-    provisioned_at: Optional[datetime] = None
-    terminated_at: Optional[datetime] = None
-    settled_at: Optional[datetime] = None
-
-
 class Ec2UsageBreakdown(BaseModel):
     total_compute_seconds: int
     total_billable_seconds: int
     compute_cost_usd: Decimal
     ebs_cost_usd: Decimal
     total_ec2_cost_usd: Decimal
-    sandboxes: list[SandboxBillingRead] = PydanticField(default_factory=list)
-    intervals: list[ComputeIntervalRead] = PydanticField(default_factory=list)
-
-
-class AiUsageStageSummary(BaseModel):
-    stage: str
-    pipeline_phase: str
-    calls: int
-    input_tokens: int
-    output_tokens: int
-    cached_input_tokens: int
-    total_tokens: int
-    estimated_cost_usd: Decimal
-
-
-class AiUsageModelSummary(BaseModel):
-    model_id: str
-    calls: int
-    input_tokens: int
-    output_tokens: int
-    cached_input_tokens: int
-    total_tokens: int
-    estimated_cost_usd: Decimal
 
 
 class AiUsageBreakdown(BaseModel):
@@ -236,8 +179,6 @@ class AiUsageBreakdown(BaseModel):
     total_cached_input_tokens: int
     total_tokens: int
     total_ai_cost_usd: Decimal
-    by_stage: list[AiUsageStageSummary] = PydanticField(default_factory=list)
-    by_model: list[AiUsageModelSummary] = PydanticField(default_factory=list)
 
 
 class CircularUsageResponse(BaseModel):
