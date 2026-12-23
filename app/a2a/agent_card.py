@@ -1,0 +1,253 @@
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentProvider,
+    AgentSkill,
+    HTTPAuthSecurityScheme,
+    SecurityRequirement,
+    SecurityScheme,
+    StringList,
+)
+
+from app.core.config import settings
+
+A2A_BASE_PATH = "/a2a"
+LEGACY_AGENT_CARD_PATH = "/.well-known/agent.json"
+
+
+AGENT_NAME = "Circulex Compliance Orchestrator"
+
+
+def build_circulex_skills() -> list[AgentSkill]:
+    """Builds the unified skill catalog exposing all Circulex capabilities."""
+    bearer_requirement = [SecurityRequirement(schemes={"bearerAuth": StringList()})]
+    return [
+        AgentSkill(
+            id="capabilities",
+            name="Describe Circulex Capabilities",
+            description=(
+                "Explains Circulex's end-to-end regulatory compliance capabilities, "
+                "available A2A skills, required inputs, and authentication expectations."
+            ),
+            tags=["discovery", "help", "capabilities", "compliance"],
+            examples=[
+                "What capabilities do you support?",
+                '{"skill": "capabilities"}',
+            ],
+            input_modes=["text/plain", "application/json"],
+            output_modes=["application/json", "text/plain"],
+        ),
+        AgentSkill(
+            id="list-circulars",
+            name="List & Inspect Regulatory Circulars",
+            description=(
+                "Lists regulatory circulars for the authenticated bank team (optionally "
+                "filtered by status) or retrieves full details and linked repository PRs "
+                "for a specific circular_id."
+            ),
+            tags=["circulars", "compliance", "status", "pull-requests"],
+            examples=[
+                "List all regulatory circulars",
+                '{"skill": "list-circulars", "status": "pr_open", "limit": 20}',
+                '{"skill": "list-circulars", "circular_id": "<uuid>"}',
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="request-upload-url",
+            name="Request Circular File Upload URL",
+            description=(
+                "Generates a pre-signed S3 PUT URL and registers a StoredFile record "
+                "(returning file_id, object_key, and upload_url) so an agent can upload "
+                "a regulatory circular file directly to S3 before calling submit-circular."
+            ),
+            tags=["files", "upload", "s3", "circulars"],
+            examples=[
+                (
+                    '{"skill": "request-upload-url", "filename": "rbi-kyc-update.pdf", '
+                    '"mime_type": "application/pdf"}'
+                ),
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="submit-circular",
+            name="Launch Regulatory Compliance Pipeline",
+            description=(
+                "Registers an uploaded regulatory circular (obtain file_id from "
+                "request-upload-url or list-connected-resources, and repository_ids from "
+                "list-connected-resources), provisions an ephemeral AWS EC2 sandbox, and "
+                "starts the Temporal multi-agent pipeline to interpret clauses, map bank "
+                "MCP policies, author code/rule edits, run backtests/tests, and open GitHub PRs."
+            ),
+            tags=["circulars", "sandbox", "temporal", "automation", "pull-requests"],
+            examples=[
+                (
+                    '{"skill": "submit-circular", "file_id": "<uuid>", '
+                    '"title": "RBI KYC Update", "regulator": "RBI", '
+                    '"repository_ids": ["<repo-uuid>"]}'
+                ),
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="retry-circular",
+            name="Retry Failed Compliance Pipeline",
+            description=(
+                "Restarts ephemeral EC2 sandbox processing and Temporal execution for a "
+                "failed regulatory circular."
+            ),
+            tags=["circulars", "retry", "sandbox", "temporal"],
+            examples=[
+                '{"skill": "retry-circular", "circular_id": "<uuid>"}',
+                "Retry circular <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="get-sandbox-status",
+            name="Inspect Sandbox & Usage Breakdown",
+            description=(
+                "Retrieves the active or historical ephemeral EC2 sandbox status, attempt "
+                "history, and compute/AI token billing breakdown for a regulatory circular."
+            ),
+            tags=["sandbox", "ec2", "usage", "billing", "telemetry"],
+            examples=[
+                '{"skill": "get-sandbox-status", "circular_id": "<uuid>"}',
+                "Check sandbox status for <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="get-compliance-report",
+            name="Retrieve Compliance Report & Proposals",
+            description=(
+                "Fetches the generated compliance report from S3 for a circular, including "
+                "clause references, bank obligation mappings, code/parameter changes, impact "
+                "analysis, and Maker-Checker parameter proposals."
+            ),
+            tags=["compliance-report", "clauses", "obligations", "backtesting"],
+            examples=[
+                '{"skill": "get-compliance-report", "circular_id": "<uuid>"}',
+                "Get compliance report for <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="manage-parameter-proposal",
+            name="Maker-Checker Parameter Governance",
+            description=(
+                "Executes Maker-Checker governance steps on a bank parameter proposal: "
+                "'submit' (analyst/admin submits value), 'decide' (reviewer/admin approves "
+                "or rejects), or 'apply' (analyst/admin marks approved proposal applied)."
+            ),
+            tags=["maker-checker", "governance", "parameters", "approval"],
+            examples=[
+                (
+                    '{"skill": "manage-parameter-proposal", "action": "submit", '
+                    '"circular_id": "<uuid>", "proposal_id": "prop-1", '
+                    '"proposed_value": "50000", "note": "Aligned with Section 4.2"}'
+                ),
+                (
+                    '{"skill": "manage-parameter-proposal", "action": "decide", '
+                    '"circular_id": "<uuid>", "proposal_id": "prop-1", '
+                    '"decision": "approve", "note": "Verified against policy"}'
+                ),
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="list-connected-resources",
+            name="List Repositories, MCP Servers & Files",
+            description=(
+                "Lists the authenticated team's connected GitHub repositories, configured "
+                "bank remote MCP servers (without secrets), and uploaded circular files."
+            ),
+            tags=["github", "mcp", "files", "configuration"],
+            examples=[
+                '{"skill": "list-connected-resources"}',
+                "List connected repositories and MCP servers",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+    ]
+
+
+def build_circulex_agent_card(base_url: str = settings.BACKEND_API_URL) -> AgentCard:
+    """
+    Constructs the single canonical Circulex AgentCard publishing all
+    application capabilities under one discoverable A2A endpoint.
+    """
+    resolved_base = base_url.strip().rstrip("/")
+    api_prefix = settings.API_V1_STR.rstrip("/")
+    if api_prefix and resolved_base.endswith(api_prefix):
+        resolved_base = resolved_base.removesuffix(api_prefix).rstrip("/")
+    if not resolved_base:
+        raise ValueError("base_url (BACKEND_API_URL) must not be empty.")
+    rpc_url = f"{resolved_base}{A2A_BASE_PATH}"
+
+    return AgentCard(
+        name=AGENT_NAME,
+        description=(
+            "Single entry-point A2A agent for the Circulex regulatory compliance platform. "
+            "Exposes regulatory circular intake, Temporal + ephemeral AWS EC2 multi-agent "
+            "implementation orchestration, compliance reports, Maker-Checker parameter "
+            "governance, and GitHub/MCP workspace inspection."
+        ),
+        version="0.1.0",
+        provider=AgentProvider(
+            organization="Circulex",
+            url=resolved_base,
+        ),
+        documentation_url=f"{resolved_base}/docs",
+        supported_interfaces=[
+            AgentInterface(
+                url=rpc_url,
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            ),
+            AgentInterface(
+                url=rpc_url,
+                protocol_binding="HTTP+JSON",
+                protocol_version="1.0",
+            ),
+        ],
+        capabilities=AgentCapabilities(
+            streaming=False,
+            push_notifications=False,
+            extended_agent_card=False,
+        ),
+        security_schemes={
+            "bearerAuth": SecurityScheme(
+                http_auth_security_scheme=HTTPAuthSecurityScheme(
+                    scheme="bearer",
+                    bearer_format="JWT",
+                    description=(
+                        "Dashboard-minted Circulex Agent Bearer JWT (or Clerk session JWT) "
+                        "required for team-scoped operations. Public discovery and the "
+                        "'capabilities' skill do not require auth."
+                    ),
+                )
+            )
+        },
+        default_input_modes=["application/json", "text/plain"],
+        default_output_modes=["application/json", "text/plain"],
+        skills=build_circulex_skills(),
+    )

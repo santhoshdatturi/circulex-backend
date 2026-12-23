@@ -1,10 +1,10 @@
 # Circulex Backend
 
-FastAPI backend for the Circulex regulatory compliance platform—handling multi-tenant team authentication, direct-to-S3 circular document storage, regulatory circular tracking, GitHub App repository connections, and webhook synchronization.
+FastAPI backend for the Circulex regulatory compliance platform—handling multi-tenant team authentication, direct-to-S3 circular document storage, regulatory circular tracking, GitHub App repository connections, webhook synchronization, and the Circulex A2A (Agent-to-Agent) compliance endpoint.
 
 ## Tech Stack
 
-- **Framework**: Python 3.12+, FastAPI, Pydantic Settings
+- **Framework**: Python 3.12+, FastAPI, Pydantic Settings, [`a2a-sdk`](https://github.com/a2aproject/a2a-python)
 - **Database**: PostgreSQL (`asyncpg`), SQLModel, Alembic migrations
 - **Auth & Webhooks**: Clerk (`clerk-backend-api`, `pyjwt`, `svix`)
 - **Object Storage**: AWS S3 / S3-compatible storage (`aioboto3`)
@@ -44,6 +44,8 @@ FastAPI backend for the Circulex regulatory compliance platform—handling multi
    | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET_NAME`, `AWS_S3_ENDPOINT_URL` | S3 bucket credentials and optional custom endpoint |
    | `CLEANUP_WEBHOOK_SECRET`, `STALE_FILE_MAX_AGE_MINUTES` | Bearer secret and TTL (default `60` minutes) for stale draft cleanup |
    | `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_STATE_SECRET` | GitHub App JWT signing (via Client ID + PEM file path), install state HMAC, and webhook verification |
+   | `A2A_JWT_SECRET`, `SANDBOX_JWT_SECRET` | HMAC-SHA256 secret for user-minted A2A Agent JWTs (`A2A_JWT_SECRET` falls back to `SANDBOX_JWT_SECRET`) |
+   | `AI_GATEWAY_URL`, `AI_GATEWAY_API_KEY`, `MODEL_EXTRACTION`, `MODEL_REASONING` | Optional AI Gateway settings enabling natural-language A2A skill routing (OpenAI-compatible or Gemini) |
 
    > **Note (S3 CORS):** Because the frontend uploads files directly from the browser using presigned PUT URLs, configure CORS on your S3 bucket to allow `GET`, `PUT`, and `HEAD` from your frontend origin(s) with `AllowedHeaders: ["*"]` and `ExposeHeaders: ["ETag"]`.
 
@@ -100,8 +102,12 @@ All application routes are mounted under `settings.API_V1_STR` (plus `/health` a
 
 - **Dev Auth**: `POST /auth/session` *(active in `development` / `local` / `test`)*
 - **Files**: `GET /files`, `POST /files/upload-url`, `GET /files/{file_id}/download-url`, `DELETE /files/{file_id}`
-- **Circulars**: `GET /circulars`, `POST /circulars`, `GET /circulars/{circular_id}`, `PATCH /circulars/{circular_id}`, `DELETE /circulars/{circular_id}`
+- **Circulars**: `GET /circulars`, `POST /circulars`, `GET /circulars/{circular_id}`, `PATCH /circulars/{circular_id}`, `DELETE /circulars/{circular_id}`, `POST /circulars/{circular_id}/retry`, `GET /circulars/{circular_id}/sandbox`, `GET /circulars/{circular_id}/usage`, `GET /circulars/{circular_id}/report`, Maker-Checker parameter proposals
+- **Agent Tokens**: `GET /agent-tokens`, `POST /agent-tokens` (mints A2A Bearer JWTs inheriting caller role, or `org:admin`/`org:analyst`/`org:reviewer` when called by an admin), `DELETE /agent-tokens/{token_id}`
 - **GitHub App & Repos**: `GET /github/install-url`, `POST /github/installations/callback`, `GET /github/installations`, `GET /github/installations/{installation_id}/available-repositories`, `DELETE /github/installations/{installation_id}`, `POST /github/repositories`, `GET /github/repositories`, `PATCH /github/repositories/{repository_id}`, `DELETE /github/repositories/{repository_id}`
+- **A2A Protocol (Root-Mounted)**:
+  - `GET /.well-known/agent-card.json` (and legacy `GET /.well-known/agent.json`): Public Agent Card publishing all 9 Circulex skills
+  - `POST /a2a` (JSON-RPC 2.0) & `POST /a2a/message:send` (HTTP+JSON REST): Single-endpoint A2A execution supporting structured JSON (`{"skill": "..."}`) and natural-language routing, authenticated via `Authorization: Bearer <agent-token>` (except public `capabilities`)
 - **Webhooks**:
   - `POST /webhooks/clerk` (Svix-verified Clerk user/team sync)
   - `POST /webhooks/github` (HMAC-SHA256 GitHub App installation events)

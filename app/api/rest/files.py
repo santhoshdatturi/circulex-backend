@@ -10,7 +10,6 @@ from app.api.dependencies import (
     get_current_user_id,
     require_team_analyst,
 )
-from app.core.errors import ErrorCode, ValidationFailed
 from app.infrastructure.database import get_db_session
 from app.models.file import (
     FileDownloadResponse,
@@ -51,12 +50,6 @@ async def create_upload_url(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> FileUploadResponse:
     """Generates a pre-signed S3 PUT URL for direct client upload."""
-    if not payload.filename.strip():
-        raise ValidationFailed(
-            "Filename is required.",
-            code=ErrorCode.FILENAME_REQUIRED,
-        )
-
     stored_file, upload_url = await storage_service.create_upload_url(
         db,
         team_id=team_id,

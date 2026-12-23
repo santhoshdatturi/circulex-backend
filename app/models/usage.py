@@ -155,7 +155,9 @@ class SandboxAiUsageItem(BaseModel):
 
 
 class SandboxUsageIngestRequest(BaseModel):
-    events: list[SandboxAiUsageItem] = PydanticField(default_factory=list, max_length=200)
+    events: list[SandboxAiUsageItem] = PydanticField(
+        default_factory=list, max_length=200
+    )
 
 
 class SandboxUsageIngestResponse(BaseModel):

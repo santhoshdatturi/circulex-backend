@@ -480,3 +480,63 @@ def verify_sandbox_jwt(token: str, *, expected_circular_id: str) -> str:
     if not team_id:
         raise ValueError("Sandbox token missing team_id.")
     return team_id
+
+
+def _get_a2a_jwt_secret() -> str:
+    secret = settings.A2A_JWT_SECRET.strip() or settings.SANDBOX_JWT_SECRET.strip()
+    if secret:
+        return secret
+    if settings.ENV in _DEV_ENVS:
+        return "circulex-dev-a2a-jwt-secret"
+    raise RuntimeError("A2A_JWT_SECRET is not configured.")
+
+
+def create_a2a_agent_jwt(
+    *,
+    token_id: str,
+    user_id: str,
+    team_id: str,
+    team_role: str,
+    ttl_seconds: int,
+) -> str:
+    """Signs an HS256 JWT for an external A2A client scoped to the creator's team and role."""
+    now = int(time.time())
+    payload = {
+        "sub": user_id,
+        "org_id": team_id,
+        "org_role": team_role,
+        "jti": token_id,
+        "iss": "circulex-backend",
+        "aud": "circulex-a2a",
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    return jwt.encode(payload, _get_a2a_jwt_secret(), algorithm="HS256")
+
+
+def is_a2a_agent_jwt(token: str) -> bool:
+    """Returns True when an unverified JWT carries the Circulex A2A issuer and audience."""
+    try:
+        unverified = _decode_unverified_jwt_payload(token)
+    except Exception:
+        return False
+    return (
+        unverified.get("iss") == "circulex-backend"
+        and unverified.get("aud") == "circulex-a2a"
+    )
+
+
+def verify_a2a_agent_jwt(token: str) -> Dict[str, Any]:
+    """Verifies a user-minted A2A Agent JWT and returns its claims."""
+    try:
+        claims = jwt.decode(
+            token,
+            _get_a2a_jwt_secret(),
+            algorithms=["HS256"],
+            audience="circulex-a2a",
+            issuer="circulex-backend",
+            options={"require": ["sub", "org_id", "org_role", "jti", "exp", "iat"]},
+        )
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"Invalid A2A agent token: {exc}") from exc
+    return claims

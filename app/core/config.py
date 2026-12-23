@@ -223,6 +223,8 @@ class Settings(BaseSettings):
 
     # HMAC-SHA256 secret used to sign/verify internal API JWTs issued to EC2 sandboxes
     SANDBOX_JWT_SECRET: str = ""
+    # Optional dedicated HMAC-SHA256 secret for user-minted A2A Agent JWTs (falls back to SANDBOX_JWT_SECRET)
+    A2A_JWT_SECRET: str = ""
 
     # AI Gateway & deterministic model IDs injected into EC2 sandbox.env
     AI_GATEWAY_URL: str = ""
@@ -259,9 +261,7 @@ class Settings(BaseSettings):
     TEMPORAL_PR_REVIEW_TIMEOUT_DAYS: int = (
         14  # Max days workflow waits for PR merge/close before terminating EC2
     )
-    TEMPORAL_SANDBOX_RETENTION_SECONDS: int = (
-        86400  # Seconds to keep EC2 stopped for debugging before terminating (0 = immediate)
-    )
+    TEMPORAL_SANDBOX_RETENTION_SECONDS: int = 86400  # Seconds to keep EC2 stopped for debugging before terminating (0 = immediate)
 
     # OpenTelemetry Observability (OTLP http/protobuf traces)
     OTEL_ENABLED: bool = False

@@ -1,3 +1,4 @@
+from app.models.agent_token import AgentToken
 from app.models.circular import CircularRepository, RegulatoryCircular
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository, GitHubInstallation
@@ -9,6 +10,7 @@ from app.models.usage import AiUsageEvent, SandboxComputeInterval
 from app.models.user import User
 
 __all__ = [
+    "AgentToken",
     "AiModelPricingRate",
     "AiUsageEvent",
     "CircularRepository",

@@ -85,6 +85,46 @@ async def _load_circular_with_repositories(
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+async def list_circulars(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    status: CircularStatus | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[RegulatoryCircular]:
+    """Lists regulatory circulars belonging to a team with eager-loaded file and repositories."""
+    stmt = (
+        select(RegulatoryCircular)
+        .where(col(RegulatoryCircular.team_id) == team_id)
+        .options(
+            selectinload(cast(Any, RegulatoryCircular.file)),
+            selectinload(cast(Any, RegulatoryCircular.repositories)),
+        )
+    )
+    if status is not None:
+        stmt = stmt.where(col(RegulatoryCircular.status) == status)
+    stmt = (
+        stmt.order_by(col(RegulatoryCircular.created_at).desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def get_circular(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> RegulatoryCircular:
+    """Loads a single team-scoped circular or raises CircularNotFound."""
+    circular = await _load_circular_with_repositories(db, circular_id, team_id)
+    if circular is None:
+        raise CircularNotFound(str(circular_id))
+    return circular
+
+
 async def create_circular(
     db: AsyncSession,
     *,

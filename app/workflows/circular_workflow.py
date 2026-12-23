@@ -226,19 +226,14 @@ class CircularImplementationWorkflow:
     ) -> None:
         """Stops the sandbox for the retention window if configured, then always terminates it."""
         try:
-            if (
-                payload.sandbox_retention_seconds > 0
-                and not self._terminate_requested
-            ):
+            if payload.sandbox_retention_seconds > 0 and not self._terminate_requested:
                 try:
                     await self._stop_sandbox(
                         instance_id, payload.circular_id, retry_policy
                     )
                     await workflow.wait_condition(
                         lambda: self._terminate_requested,
-                        timeout=timedelta(
-                            seconds=payload.sandbox_retention_seconds
-                        ),
+                        timeout=timedelta(seconds=payload.sandbox_retention_seconds),
                     )
                 except TimeoutError:
                     pass
@@ -255,6 +250,7 @@ class CircularImplementationWorkflow:
                 start_to_close_timeout=timedelta(minutes=5),
                 retry_policy=retry_policy,
             )
+
     async def _wait_for_pr_review_cycle(
         self,
         payload: CircularWorkflowInput,

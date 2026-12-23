@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlmodel import Field, Relationship, SQLModel
 
 if TYPE_CHECKING:
+    from app.models.agent_token import AgentToken
     from app.models.circular import RegulatoryCircular
     from app.models.file import StoredFile
     from app.models.github import ConnectedRepository, GitHubInstallation
@@ -56,6 +57,10 @@ class Team(SQLModel, table=True):
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
     ai_usage_events: List["AiUsageEvent"] = Relationship(
+        back_populates="team",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    agent_tokens: List["AgentToken"] = Relationship(
         back_populates="team",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )

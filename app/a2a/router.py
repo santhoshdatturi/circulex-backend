@@ -1,0 +1,398 @@
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from app.core.config import settings
+from app.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
+
+logger = logging.getLogger(__name__)
+
+_CLARIFY_FALLBACK = (
+    "Please clarify which skill and parameters you want to run, "
+    "or send JSON with a 'skill' field."
+)
+
+_SYSTEM_PROMPT = (
+    "You are the routing layer for the Circulex Compliance Orchestrator A2A agent. "
+    "Select the single most appropriate tool for the caller's request and extract its "
+    "parameters accurately. Never invent UUIDs, file_ids, or proposal_ids. "
+    "If a required parameter (such as circular_id, filename, file_id, title, or "
+    "proposal_id) is missing and cannot be inferred from the prompt, ask a concise "
+    "clarifying question in plain text instead of calling a tool."
+)
+
+_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "capabilities",
+        "description": "Describe Circulex capabilities, supported A2A skills, and authentication requirements.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "request_upload_url",
+        "description": "Create a pre-signed S3 PUT upload URL and register a StoredFile (returns file_id and upload_url).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "Original filename (e.g. rbi-kyc.pdf).",
+                },
+                "mime_type": {
+                    "type": "string",
+                    "description": "MIME type (defaults to application/pdf).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["circulars", "reports"],
+                    "description": "Storage scope (defaults to circulars).",
+                },
+            },
+            "required": ["filename"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_circulars",
+        "description": "List regulatory circulars for the team, or inspect a single circular when circular_id is provided.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {
+                    "type": "string",
+                    "description": "Optional circular UUID.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "uploaded",
+                        "queued",
+                        "processing",
+                        "awaiting_review",
+                        "pr_open",
+                        "partially_merged",
+                        "merged",
+                        "closed",
+                        "timed_out",
+                        "failed",
+                    ],
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "submit_circular",
+        "description": "Register an uploaded circular (file_id) and launch the Temporal + EC2 compliance pipeline.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_id": {
+                    "type": "string",
+                    "description": "UUID from request-upload-url or list-connected-resources.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Title of the regulatory circular.",
+                },
+                "regulator": {
+                    "type": "string",
+                    "description": "Issuing regulator name (e.g. RBI, SEBI).",
+                },
+                "reference_number": {"type": "string"},
+                "notes": {"type": "string"},
+                "repository_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Connected repository UUIDs to update.",
+                },
+            },
+            "required": ["file_id", "title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "retry_circular",
+        "description": "Restart sandbox processing for a failed regulatory circular.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {
+                    "type": "string",
+                    "description": "UUID of the failed circular.",
+                },
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_sandbox_status",
+        "description": "Get ephemeral EC2 sandbox status and compute/AI usage billing breakdown for a circular.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_compliance_report",
+        "description": "Retrieve parsed clauses, obligation mappings, parameter changes, and Maker-Checker proposals for a circular.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "manage_parameter_proposal",
+        "description": "Submit a maker value, record a checker approve/reject decision, or mark an approved proposal applied.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["submit", "decide", "apply"]},
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+                "proposal_id": {
+                    "type": "string",
+                    "description": "Parameter proposal ID (e.g. prop-1).",
+                },
+                "proposed_value": {
+                    "type": "string",
+                    "description": "Value when action=submit.",
+                },
+                "decision": {
+                    "type": "string",
+                    "enum": ["approve", "reject"],
+                    "description": "Decision when action=decide.",
+                },
+                "note": {"type": "string"},
+            },
+            "required": ["action", "circular_id", "proposal_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_connected_resources",
+        "description": "List connected GitHub repositories (repository_ids), bank MCP servers, and uploaded files.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SkillMatch:
+    """Matched Circulex skill and extracted parameters."""
+
+    skill_id: str
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class InputRequired:
+    """Clarifying prompt returned when required skill parameters are missing."""
+
+    message: str
+
+
+type SkillRouteResult = SkillMatch | InputRequired
+
+
+def normalize_skill_id(name: str) -> str:
+    return name.strip().lower().replace("_", "-")
+
+
+def _resolve_gateway_config() -> tuple[str, str, str]:
+    gateway_url = settings.AI_GATEWAY_URL.strip().rstrip("/")
+    api_key = settings.AI_GATEWAY_API_KEY.strip()
+    model_id = (settings.MODEL_EXTRACTION or settings.MODEL_REASONING).strip()
+    if not gateway_url or not api_key or not model_id:
+        raise ValidationFailed(
+            "Natural-language routing requires AI_GATEWAY_URL, AI_GATEWAY_API_KEY, and "
+            "MODEL_EXTRACTION (or MODEL_REASONING) to be configured. Send structured JSON "
+            'with an explicit "skill" field instead (for example {"skill": "capabilities"}).'
+        )
+    return gateway_url, api_key, model_id
+
+
+def _is_unset_llm_arg(value: Any) -> bool:
+    return value is None or (
+        isinstance(value, str) and value.strip().lower() in ("", "none", "null")
+    )
+
+
+def _clean_arguments(raw_dict: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in raw_dict.items() if not _is_unset_llm_arg(v)}
+
+
+def _parse_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return _clean_arguments(raw_args)
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return _clean_arguments(parsed)
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+async def _post_gateway_json(
+    endpoint: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    result_key: str,
+) -> list[dict[str, Any]]:
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.post(endpoint, headers=headers, json=payload)
+    response.raise_for_status()
+    items = response.json().get(result_key) or []
+    if not items:
+        raise DependencyUnavailable(
+            "AI routing gateway returned an empty response.",
+            code=ErrorCode.EXTERNAL_SERVICE_FAILED,
+        )
+    return items
+
+
+async def _call_openai_gateway(
+    *,
+    gateway_url: str,
+    api_key: str,
+    model_id: str,
+    user_text: str,
+) -> SkillRouteResult:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["parameters"],
+            },
+        }
+        for tool in _TOOL_DEFINITIONS
+    ]
+    choices = await _post_gateway_json(
+        f"{gateway_url}/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload={
+            "model": model_id,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": user_text},
+            ],
+            "tools": tools,
+            "tool_choice": "auto",
+        },
+        result_key="choices",
+    )
+    message = choices[0].get("message") or {}
+    tool_calls = message.get("tool_calls") or []
+    if tool_calls:
+        fn = tool_calls[0].get("function") or {}
+        name = str(fn.get("name") or "")
+        if name:
+            return SkillMatch(
+                skill_id=normalize_skill_id(name),
+                params=_parse_arguments(fn.get("arguments")),
+            )
+
+    content = str(message.get("content") or "").strip()
+    return InputRequired(message=content or _CLARIFY_FALLBACK)
+
+
+async def _call_gemini_gateway(
+    *,
+    gateway_url: str,
+    api_key: str,
+    model_id: str,
+    user_text: str,
+) -> SkillRouteResult:
+    base = gateway_url.rstrip("/")
+    if not base.endswith("/v1beta") and not base.endswith("/v1"):
+        base = f"{base}/v1beta"
+    candidates = await _post_gateway_json(
+        f"{base}/models/{model_id}:generateContent",
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        payload={
+            "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "tools": [{"functionDeclarations": _TOOL_DEFINITIONS}],
+            "generationConfig": {"temperature": 0.0},
+        },
+        result_key="candidates",
+    )
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text_parts: list[str] = []
+    for part in parts:
+        fn_call = part.get("functionCall")
+        if isinstance(fn_call, dict) and fn_call.get("name"):
+            return SkillMatch(
+                skill_id=normalize_skill_id(str(fn_call["name"])),
+                params=_parse_arguments(fn_call.get("args")),
+            )
+        if isinstance(part.get("text"), str) and part["text"].strip():
+            text_parts.append(part["text"].strip())
+
+    return InputRequired(message="\n".join(text_parts) or _CLARIFY_FALLBACK)
+
+
+async def route_natural_language_request(raw_text: str) -> SkillRouteResult:
+    """
+    Uses the configured lightweight extraction model to map a natural-language
+    A2A prompt onto a typed Circulex skill and parameter dictionary.
+    """
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return SkillMatch(skill_id="capabilities")
+
+    gateway_url, api_key, model_id = _resolve_gateway_config()
+    try:
+        if urlparse(gateway_url).hostname == "generativelanguage.googleapis.com":
+            return await _call_gemini_gateway(
+                gateway_url=gateway_url,
+                api_key=api_key,
+                model_id=model_id,
+                user_text=cleaned,
+            )
+        return await _call_openai_gateway(
+            gateway_url=gateway_url,
+            api_key=api_key,
+            model_id=model_id,
+            user_text=cleaned,
+        )
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        logger.warning("A2A LLM routing failed: %s", exc)
+        raise DependencyUnavailable(
+            "Natural-language skill routing is temporarily unavailable. "
+            'Send structured JSON with an explicit "skill" field or retry shortly.',
+            code=ErrorCode.EXTERNAL_SERVICE_FAILED,
+        ) from exc

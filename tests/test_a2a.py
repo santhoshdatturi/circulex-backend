@@ -1,0 +1,842 @@
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from a2a.client.card_resolver import A2ACardResolver
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.constants import TeamRole
+from app.core.security import create_a2a_agent_jwt
+from app.infrastructure.storage import operations as storage_ops
+from app.models.agent_token import AgentToken
+from app.models.circular import CircularStatus, RegulatoryCircular
+
+API = settings.API_V1_STR
+
+
+def _rpc_send_message(
+    *,
+    method: str = "SendMessage",
+    parts: list[dict[str, Any]],
+    rpc_id: str = "req-1",
+    role: str = "ROLE_USER",
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": method,
+        "params": {
+            "message": {
+                "messageId": str(uuid4()),
+                "role": role,
+                "parts": parts,
+            }
+        },
+    }
+
+
+def _extract_artifact_data(rpc_response: dict[str, Any]) -> dict[str, Any]:
+    task = rpc_response["result"]["task"]
+    artifacts = task.get("artifacts", [])
+    assert artifacts, f"Expected artifacts in task response: {rpc_response}"
+    for part in artifacts[0].get("parts", []):
+        if isinstance(part.get("data"), dict):
+            return part["data"]
+    raise AssertionError(f"No structured data part found in artifact: {artifacts}")
+
+
+async def test_agent_card_discovery_and_single_agent_skills(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BACKEND_API_URL", "https://api.circulex.example.com")
+
+    resp = await client.get("/.well-known/agent-card.json")
+    assert resp.status_code == 200
+    assert "ETag" in resp.headers
+    assert resp.headers.get("Cache-Control") == "public, max-age=300"
+
+    card_json = resp.json()
+    assert card_json["name"] == "Circulex Compliance Orchestrator"
+    skill_ids = {skill["id"] for skill in card_json["skills"]}
+    assert skill_ids == {
+        "capabilities",
+        "request-upload-url",
+        "list-circulars",
+        "submit-circular",
+        "retry-circular",
+        "get-sandbox-status",
+        "get-compliance-report",
+        "manage-parameter-proposal",
+        "list-connected-resources",
+    }
+    interfaces = {
+        iface["protocolBinding"]: iface["url"]
+        for iface in card_json["supportedInterfaces"]
+    }
+    assert interfaces["JSONRPC"] == "https://api.circulex.example.com/a2a"
+    assert interfaces["HTTP+JSON"] == "https://api.circulex.example.com/a2a"
+
+    # Conditional GET honors ETag
+    not_modified = await client.get(
+        "/.well-known/agent-card.json",
+        headers={"If-None-Match": resp.headers["ETag"]},
+    )
+    assert not_modified.status_code == 304
+
+    # Official A2A SDK card resolver parses the published card cleanly
+    resolver = A2ACardResolver(client, base_url="http://test")
+    resolved_card = await resolver.get_agent_card()
+    assert resolved_card.name == "Circulex Compliance Orchestrator"
+    assert len(resolved_card.skills) == 9
+
+    # Legacy v0.3 /.well-known/agent.json alias is also discoverable
+    legacy_resp = await client.get("/.well-known/agent.json")
+    assert legacy_resp.status_code == 200
+    assert legacy_resp.json()["name"] == "Circulex Compliance Orchestrator"
+
+
+async def test_a2a_capabilities_public_v1_and_v03_compat(
+    client: AsyncClient,
+) -> None:
+    # A2A v1.0 JSON-RPC SendMessage (explicit skill fast path)
+    v1_resp = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            method="SendMessage",
+            parts=[{"data": {"skill": "capabilities"}}],
+        ),
+    )
+    assert v1_resp.status_code == 200
+    v1_body = v1_resp.json()
+    task = v1_body["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    data = _extract_artifact_data(v1_body)
+    assert len(data["skills"]) == 9
+
+    # A2A v0.3 JSON-RPC message/send compatibility (empty text defaults to capabilities)
+    v03_resp = await client.post(
+        "/a2a",
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-v03",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": '{"skill": "capabilities"}'}],
+                }
+            },
+        },
+    )
+    assert v03_resp.status_code == 200
+    v03_body = v03_resp.json()
+    assert v03_body["result"]["status"]["state"] == "completed"
+
+
+async def test_a2a_llm_router_openai_gemini_and_input_required(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without AI_GATEWAY_API_KEY configured, natural language returns clean validation error
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "")
+    unconfigured = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"text": "List all my circulars"}]),
+    )
+    assert unconfigured.status_code == 200
+    assert (
+        unconfigured.json()["result"]["task"]["status"]["state"] == "TASK_STATE_FAILED"
+    )
+
+    # Configure OpenAI-compatible AI Gateway
+    monkeypatch.setattr(
+        settings, "AI_GATEWAY_URL", "https://integrate.api.nvidia.com/v1"
+    )
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "test-gateway-key")
+    monkeypatch.setattr(settings, "MODEL_EXTRACTION", "nvidia/nemotron-3.5")
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            del args
+
+        async def post(
+            self, url: str, headers: dict[str, str], json: dict[str, Any]
+        ) -> MagicMock:
+            captured_calls.append({"url": url, "headers": headers, "json": json})
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            user_prompt = (
+                json["messages"][-1]["content"]
+                if "messages" in json
+                else json["contents"][0]["parts"][0]["text"]
+            )
+            if "ambiguous" in user_prompt:
+                if "contents" in json:
+                    resp.json.return_value = {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": "Which circular_id do you want to inspect?"
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                else:
+                    resp.json.return_value = {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "Which circular_id do you want to inspect?"
+                                }
+                            }
+                        ]
+                    }
+                return resp
+
+            if "contents" in json:
+                resp.json.return_value = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "capabilities",
+                                            "args": {},
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+                return resp
+
+            resp.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "list_circulars",
+                                        "arguments": '{"status": "pr_open"}',
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            return resp
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    # OpenAI gateway routes NL "List open PR circulars" -> list-circulars -> requires Bearer token
+    auth_req = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"text": "List open PR circulars"}]),
+    )
+    assert auth_req.status_code == 200
+    assert (
+        auth_req.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_AUTH_REQUIRED"
+    )
+    assert captured_calls[-1]["url"].endswith("/chat/completions")
+
+    # Ambiguous prompt -> LLM asks for missing info -> TASK_STATE_INPUT_REQUIRED
+    input_req = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"text": "ambiguous check report"}]),
+    )
+    assert input_req.status_code == 200
+    input_task = input_req.json()["result"]["task"]
+    assert input_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+
+    # Gemini AI Studio gateway works identically
+    monkeypatch.setattr(
+        settings, "AI_GATEWAY_URL", "https://generativelanguage.googleapis.com"
+    )
+    monkeypatch.setattr(settings, "MODEL_EXTRACTION", "gemini-2.5-flash")
+    gemini_resp = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"text": "What can you do?"}]),
+    )
+    assert gemini_resp.status_code == 200
+    assert (
+        gemini_resp.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_COMPLETED"
+    )
+    assert "generativelanguage.googleapis.com" in captured_calls[-1]["url"]
+
+
+async def test_a2a_authenticated_skills_require_bearer_token(
+    client: AsyncClient,
+) -> None:
+    resp = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "list-circulars"}}]),
+    )
+    assert resp.status_code == 200
+    task = resp.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
+
+
+async def test_a2a_end_to_end_skills_and_rbac(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_s3: dict[str, AsyncMock],
+    mock_github: dict[str, AsyncMock],
+    mock_temporal: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-analyst_a|org_team_a|org:analyst"
+    }
+    admin_headers = {"Authorization": "Bearer mock-token-admin_a|org_team_a|org:admin"}
+    reviewer_headers = {
+        "Authorization": "Bearer mock-token-reviewer_a|org_team_a|org:reviewer"
+    }
+    team_b_headers = {"Authorization": "Bearer mock-token-admin_b|org_team_b|org:admin"}
+
+    # Seed GitHub installation & repositories for Team A
+    install_url_resp = await client.get(
+        f"{API}/github/install-url", headers=admin_headers
+    )
+    assert install_url_resp.status_code == 200
+    state = parse_qs(urlparse(install_url_resp.json()["install_url"]).query)["state"][0]
+    cb_resp = await client.post(
+        f"{API}/github/installations/callback",
+        headers=admin_headers,
+        json={"github_installation_id": 987654, "state": state},
+    )
+    assert cb_resp.status_code == 200
+    repos_resp = await client.get(f"{API}/github/repositories", headers=analyst_headers)
+    assert repos_resp.status_code == 200
+    repo_ids = [r["id"] for r in repos_resp.json()]
+    assert repo_ids
+
+    # Analyst requests upload URL directly via A2A request-upload-url skill
+    upload_a2a_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "request-upload-url",
+                        "filename": "rbi-circular-a2a.pdf",
+                        "mime_type": "application/pdf",
+                    }
+                }
+            ]
+        ),
+    )
+    assert upload_a2a_resp.status_code == 200
+    upload_a2a_body = upload_a2a_resp.json()
+    assert (
+        upload_a2a_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    )
+    upload_data = _extract_artifact_data(upload_a2a_body)
+    file_id = upload_data["file_id"]
+    assert upload_data["upload_url"] == "https://s3.example.com/presigned-put"
+
+    # Reviewer cannot submit a circular via A2A
+    forbidden_submit = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "submit-circular",
+                        "file_id": file_id,
+                        "title": "Blocked Review Submission",
+                        "repository_ids": [repo_ids[0]],
+                    }
+                }
+            ]
+        ),
+    )
+    assert forbidden_submit.status_code == 200
+    assert (
+        forbidden_submit.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_FAILED"
+    )
+
+    # Analyst submits circular via A2A submit-circular skill
+    submit_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "submit-circular",
+                        "file_id": file_id,
+                        "title": "RBI Digital Lending Update",
+                        "regulator": "RBI",
+                        "repository_ids": [repo_ids[0]],
+                    }
+                }
+            ]
+        ),
+    )
+    assert submit_resp.status_code == 200
+    submit_body = submit_resp.json()
+    assert submit_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    submit_data = _extract_artifact_data(submit_body)
+    circular_id = submit_data["circular"]["id"]
+    assert submit_data["circular"]["status"] == "queued"
+
+    # List circulars via A2A (handles LLM-style status="None" / null limit gracefully)
+    list_resp = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "text": '{"skill": "list-circulars", "status": "None", "limit": "None", "offset": null}'
+                }
+            ]
+        ),
+    )
+    assert list_resp.status_code == 200
+    list_data = _extract_artifact_data(list_resp.json())
+    assert list_data["count"] == 1
+    assert list_data["circulars"][0]["id"] == circular_id
+
+    # Team B cannot inspect Team A's circular via A2A
+    cross_team = await client.post(
+        "/a2a",
+        headers={**team_b_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "list-circulars", "circular_id": circular_id}}]
+        ),
+    )
+    assert cross_team.status_code == 200
+    assert cross_team.json()["result"]["task"]["status"]["state"] == "TASK_STATE_FAILED"
+
+    # Inspect sandbox & usage via A2A
+    sandbox_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "get-sandbox-status",
+                        "circular_id": circular_id,
+                    }
+                }
+            ]
+        ),
+    )
+    assert sandbox_resp.status_code == 200
+    sandbox_data = _extract_artifact_data(sandbox_resp.json())
+    assert sandbox_data["sandbox"]["circular_id"] == circular_id
+    assert sandbox_data["usage"]["circular_id"] == circular_id
+
+    # Mock S3 compliance report & test natural-language report + Maker-Checker governance
+    report_doc = {
+        "circular_id": circular_id,
+        "change_scope": "code_and_parameters",
+        "summary": "Updated KYC threshold",
+        "impact_analysis": "Low latency impact",
+        "change_overview": "Threshold updated from 25000 to 50000",
+        "clause_references": ["Clause 4.2"],
+        "obligation_mappings": [],
+        "parameter_proposals": [
+            {
+                "proposal_id": "prop-1",
+                "clause_id": "Clause 4.2",
+                "bank_policy_ref": "POL-KYC-01",
+                "policy_id": "kyc_limit",
+                "service_or_table": "kyc_rules",
+                "parameter_key": "max_unverified_amount",
+                "current_value": "25000",
+                "proposed_value": "50000",
+                "unit": "INR",
+                "rationale": "Mandatory RBI cap",
+            }
+        ],
+        "parameter_changes": [],
+    }
+    stored_objects: dict[str, bytes] = {
+        f"org_team_a/{circular_id}/compliance_report.json": json.dumps(
+            report_doc
+        ).encode("utf-8")
+    }
+
+    async def fake_download(key: str, _scope: Any) -> bytes | None:
+        return stored_objects.get(key)
+
+    async def fake_upload(
+        data: bytes, key: str, _scope: Any, mime_type: str = "application/json"
+    ) -> str:
+        del mime_type
+        stored_objects[key] = data
+        return key
+
+    monkeypatch.setattr(storage_ops, "download", fake_download)
+    monkeypatch.setattr(storage_ops, "upload", fake_upload)
+
+    report_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "get-compliance-report",
+                        "circular_id": circular_id,
+                    }
+                }
+            ]
+        ),
+    )
+    assert report_resp.status_code == 200
+    report_data = _extract_artifact_data(report_resp.json())
+    assert report_data["report"]["parameter_proposals"][0]["proposal_id"] == "prop-1"
+
+    # Maker submit (analyst) -> Checker approve (reviewer) -> Apply (analyst)
+    maker_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-parameter-proposal",
+                        "action": "submit",
+                        "circular_id": circular_id,
+                        "proposal_id": "prop-1",
+                        "proposed_value": "50000",
+                        "note": "Submitted via A2A",
+                    }
+                }
+            ]
+        ),
+    )
+    assert maker_resp.status_code == 200
+    assert (
+        _extract_artifact_data(maker_resp.json())["proposal"]["status"]
+        == "pending_checker"
+    )
+
+    checker_resp = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-parameter-proposal",
+                        "action": "decide",
+                        "circular_id": circular_id,
+                        "proposal_id": "prop-1",
+                        "decision": "approve",
+                        "note": "Approved via A2A",
+                    }
+                }
+            ]
+        ),
+    )
+    assert checker_resp.status_code == 200
+    assert (
+        _extract_artifact_data(checker_resp.json())["proposal"]["status"] == "approved"
+    )
+
+    apply_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-parameter-proposal",
+                        "action": "apply",
+                        "circular_id": circular_id,
+                        "proposal_id": "prop-1",
+                        "note": "Applied via A2A",
+                    }
+                }
+            ]
+        ),
+    )
+    assert apply_resp.status_code == 200
+    assert _extract_artifact_data(apply_resp.json())["proposal"]["status"] == "applied"
+
+    # List connected resources via A2A
+    resources_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "list-connected-resources"}}]),
+    )
+    assert resources_resp.status_code == 200
+    resources_data = _extract_artifact_data(resources_resp.json())
+    assert len(resources_data["repositories"]) >= 1
+    assert len(resources_data["files"]) >= 1
+
+    # Retry failed circular via A2A
+    circular_obj = await db_session.get(RegulatoryCircular, UUID(circular_id))
+    assert circular_obj is not None
+    circular_obj.status = CircularStatus.FAILED
+    await db_session.commit()
+
+    retry_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "retry-circular", "circular_id": circular_id}}]
+        ),
+    )
+    assert retry_resp.status_code == 200
+    retry_data = _extract_artifact_data(retry_resp.json())
+    assert retry_data["circular"]["status"] == "queued"
+
+
+async def test_dashboard_agent_tokens_inherit_role_expiry_and_revoke(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_s3: dict[str, AsyncMock],
+) -> None:
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-analyst_tok|org_team_tok|org:analyst"
+    }
+    reviewer_headers = {
+        "Authorization": "Bearer mock-token-reviewer_tok|org_team_tok|org:reviewer"
+    }
+    admin_headers = {
+        "Authorization": "Bearer mock-token-admin_tok|org_team_tok|org:admin"
+    }
+
+    # 1. Analyst creates a 2-hour token -> inherits org:analyst + custom expiry
+    analyst_create = await client.post(
+        f"{API}/agent-tokens",
+        headers=analyst_headers,
+        json={"name": "Analyst A2A Bot", "expires_in_seconds": 7200},
+    )
+    assert analyst_create.status_code == 201
+    analyst_body = analyst_create.json()
+    analyst_token_meta = analyst_body["token"]
+    analyst_bearer = analyst_body["access_token"]
+    assert analyst_token_meta["role"] == "org:analyst"
+    assert analyst_token_meta["created_by_id"] == "analyst_tok"
+    assert analyst_token_meta["team_id"] == "org_team_tok"
+    delta_seconds = (
+        datetime.fromisoformat(analyst_token_meta["expires_at"])
+        - datetime.fromisoformat(analyst_token_meta["created_at"])
+    ).total_seconds()
+    assert 7190 <= delta_seconds <= 7210
+
+    # 2. Reviewer creates a 24-hour token -> inherits org:reviewer
+    reviewer_create = await client.post(
+        f"{API}/agent-tokens",
+        headers=reviewer_headers,
+        json={"name": "Reviewer Read Bot", "expires_in_seconds": 86400},
+    )
+    assert reviewer_create.status_code == 201
+    reviewer_bearer = reviewer_create.json()["access_token"]
+    assert reviewer_create.json()["token"]["role"] == "org:reviewer"
+
+    # Non-admin cannot mint a token for a different role
+    escalate_resp = await client.post(
+        f"{API}/agent-tokens",
+        headers=analyst_headers,
+        json={
+            "name": "Escalation Attempt",
+            "expires_in_seconds": 3600,
+            "role": "org:admin",
+        },
+    )
+    assert escalate_resp.status_code == 403
+
+    # Admin can mint analyst or reviewer tokens explicitly
+    admin_analyst_create = await client.post(
+        f"{API}/agent-tokens",
+        headers=admin_headers,
+        json={
+            "name": "Admin Minted Analyst",
+            "expires_in_seconds": 3600,
+            "role": "org:analyst",
+        },
+    )
+    assert admin_analyst_create.status_code == 201
+    assert admin_analyst_create.json()["token"]["role"] == "org:analyst"
+
+    admin_reviewer_create = await client.post(
+        f"{API}/agent-tokens",
+        headers=admin_headers,
+        json={
+            "name": "Admin Minted Reviewer",
+            "expires_in_seconds": 3600,
+            "role": "org:reviewer",
+        },
+    )
+    assert admin_reviewer_create.status_code == 201
+    assert admin_reviewer_create.json()["token"]["role"] == "org:reviewer"
+    admin_reviewer_bearer = admin_reviewer_create.json()["access_token"]
+
+    admin_reviewer_upload_denied = await client.post(
+        "/a2a",
+        headers={
+            "Authorization": f"Bearer {admin_reviewer_bearer}",
+            "A2A-Version": "1.0",
+        },
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "request-upload-url", "filename": "x.pdf"}}]
+        ),
+    )
+    assert admin_reviewer_upload_denied.status_code == 200
+    assert (
+        admin_reviewer_upload_denied.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_FAILED"
+    )
+
+    # 3. Reviewer token can list circulars on /a2a, but cannot request upload URL
+    list_ok = await client.post(
+        "/a2a",
+        headers={"Authorization": f"Bearer {reviewer_bearer}", "A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "list-circulars"}}]),
+    )
+    assert list_ok.status_code == 200
+    assert list_ok.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+    upload_denied = await client.post(
+        "/a2a",
+        headers={"Authorization": f"Bearer {reviewer_bearer}", "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "request-upload-url", "filename": "x.pdf"}}]
+        ),
+    )
+    assert upload_denied.status_code == 200
+    assert (
+        upload_denied.json()["result"]["task"]["status"]["state"] == "TASK_STATE_FAILED"
+    )
+
+    # 4. Analyst token succeeds on analyst skill and records last_used_at
+    upload_ok = await client.post(
+        "/a2a",
+        headers={"Authorization": f"Bearer {analyst_bearer}", "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "request-upload-url",
+                        "filename": "agent-minted.pdf",
+                    }
+                }
+            ]
+        ),
+    )
+    assert upload_ok.status_code == 200
+    assert (
+        upload_ok.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    )
+
+    # 5. Agent token cannot mint or list REST /v1/agent-tokens (audience-scoped to A2A)
+    rest_blocked = await client.get(
+        f"{API}/agent-tokens",
+        headers={"Authorization": f"Bearer {analyst_bearer}"},
+    )
+    assert rest_blocked.status_code == 401
+
+    # 6. Non-admin sees only own tokens; admin sees all team tokens
+    analyst_list = await client.get(f"{API}/agent-tokens", headers=analyst_headers)
+    assert analyst_list.status_code == 200
+    assert [t["name"] for t in analyst_list.json()] == ["Analyst A2A Bot"]
+    assert analyst_list.json()[0]["last_used_at"] is not None
+
+    admin_list = await client.get(f"{API}/agent-tokens", headers=admin_headers)
+    assert admin_list.status_code == 200
+    assert {t["name"] for t in admin_list.json()} == {
+        "Analyst A2A Bot",
+        "Reviewer Read Bot",
+        "Admin Minted Analyst",
+        "Admin Minted Reviewer",
+    }
+
+    # Reviewer cannot revoke analyst's token
+    forbidden_revoke = await client.delete(
+        f"{API}/agent-tokens/{analyst_token_meta['id']}",
+        headers=reviewer_headers,
+    )
+    assert forbidden_revoke.status_code == 403
+
+    # 7. Analyst revokes their token -> immediate AUTH_REQUIRED on /a2a
+    revoke_ok = await client.delete(
+        f"{API}/agent-tokens/{analyst_token_meta['id']}",
+        headers=analyst_headers,
+    )
+    assert revoke_ok.status_code == 200
+    assert revoke_ok.json()["revoked_at"] is not None
+
+    revoked_call = await client.post(
+        "/a2a",
+        headers={"Authorization": f"Bearer {analyst_bearer}", "A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "list-circulars"}}]),
+    )
+    assert revoked_call.status_code == 200
+    assert (
+        revoked_call.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_AUTH_REQUIRED"
+    )
+
+    # 8. Expired A2A token is rejected with AUTH_REQUIRED
+    expired_id = uuid4()
+    expired_record = AgentToken(
+        id=expired_id,
+        team_id="org_team_tok",
+        created_by_id="analyst_tok",
+        name="Expired Bot",
+        role=TeamRole.ANALYST,
+        token_preview="eyJ...exp",
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    db_session.add(expired_record)
+    await db_session.commit()
+    expired_jwt = create_a2a_agent_jwt(
+        token_id=str(expired_id),
+        user_id="analyst_tok",
+        team_id="org_team_tok",
+        team_role="org:analyst",
+        ttl_seconds=-60,
+    )
+    expired_call = await client.post(
+        "/a2a",
+        headers={"Authorization": f"Bearer {expired_jwt}", "A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "list-circulars"}}]),
+    )
+    assert expired_call.status_code == 200
+    assert (
+        expired_call.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_AUTH_REQUIRED"
+    )

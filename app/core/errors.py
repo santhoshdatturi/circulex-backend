@@ -26,6 +26,7 @@ class ErrorCode(StrEnum):
     MCP_AUTH_FAILED = "mcp_auth_failed"
     MCP_CONNECTION_FAILED = "mcp_connection_failed"
     SANDBOX_NOT_FOUND = "sandbox_not_found"
+    AGENT_TOKEN_NOT_FOUND = "agent_token_not_found"
     COMPLIANCE_REPORT_NOT_FOUND = "compliance_report_not_found"
     PROPOSAL_NOT_FOUND = "proposal_not_found"
     OUTSTANDING_BILLS_EXIST = "outstanding_bills_exist"
@@ -223,6 +224,15 @@ class SandboxNotFound(NotFoundError):
             "Sandbox instance not found for circular.",
             code=ErrorCode.SANDBOX_NOT_FOUND,
             context={"circular_id": circular_id},
+        )
+
+
+class AgentTokenNotFound(NotFoundError):
+    def __init__(self, token_id: str) -> None:
+        super().__init__(
+            "Agent token not found.",
+            code=ErrorCode.AGENT_TOKEN_NOT_FOUND,
+            context={"token_id": token_id},
         )
 
 

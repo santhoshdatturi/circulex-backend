@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.core.config import settings
-from app.core.errors import DependencyUnavailable, ErrorCode
+from app.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
 from app.core.errors import FileNotFound as FileNotFoundAppError
 from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
@@ -43,6 +43,11 @@ async def create_upload_url(
     scope: StorageScope = StorageScope.CIRCULAR,
 ) -> tuple[StoredFile, str]:
     """Generates a signed S3 PUT URL and creates an inactive StoredFile record."""
+    if not filename.strip():
+        raise ValidationFailed(
+            "Filename is required.",
+            code=ErrorCode.FILENAME_REQUIRED,
+        )
     file_id = uuid4()
     safe_name = _sanitize_filename(filename)
     object_key = f"{team_id}/{file_id.hex}_{safe_name}"

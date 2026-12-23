@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.rest.agent_tokens import router as agent_tokens_router
 from app.api.rest.auth import router as auth_router
 from app.api.rest.circulars import router as circulars_router
 from app.api.rest.files import router as files_router
@@ -16,6 +17,7 @@ api_router = APIRouter(prefix=settings.API_V1_STR)
 if settings.ENV in ("development", "local", "test"):
     api_router.include_router(auth_router)
 
+api_router.include_router(agent_tokens_router)
 api_router.include_router(files_router)
 api_router.include_router(circulars_router)
 api_router.include_router(github_router)

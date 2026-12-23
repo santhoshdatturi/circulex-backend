@@ -1,10 +1,8 @@
-from typing import Annotated, Any, Optional, cast
+from typing import Annotated, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
-from sqlmodel import col, select
 
 from app.api.dependencies import (
     get_current_team_id,
@@ -14,14 +12,12 @@ from app.api.dependencies import (
     require_team_reviewer,
 )
 from app.core.constants import TeamRole
-from app.core.errors import CircularNotFound
 from app.infrastructure.database import get_db_session
 from app.models.circular import (
     CircularCreate,
     CircularRead,
     CircularStatus,
     CircularUpdate,
-    RegulatoryCircular,
 )
 from app.models.compliance_report import (
     ApplyProposalRequest,
@@ -71,22 +67,13 @@ async def list_circulars(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[CircularRead]:
     """Lists regulatory circulars belonging to the active team."""
-    stmt = (
-        select(RegulatoryCircular)
-        .where(col(RegulatoryCircular.team_id) == team_id)
-        .options(
-            selectinload(cast(Any, RegulatoryCircular.file)),
-            selectinload(cast(Any, RegulatoryCircular.repositories)),
-        )
+    circulars = await circular_service.list_circulars(
+        db,
+        team_id=team_id,
+        status=circular_status,
+        limit=limit,
+        offset=offset,
     )
-    if circular_status is not None:
-        stmt = stmt.where(col(RegulatoryCircular.status) == circular_status)
-    stmt = (
-        stmt.order_by(col(RegulatoryCircular.created_at).desc())
-        .offset(offset)
-        .limit(limit)
-    )
-    circulars = list((await db.execute(stmt)).scalars().all())
     return [CircularRead.model_validate(c) for c in circulars]
 
 
@@ -96,20 +83,11 @@ async def get_circular(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> CircularRead:
-    result = await db.execute(
-        select(RegulatoryCircular)
-        .where(
-            col(RegulatoryCircular.id) == circular_id,
-            col(RegulatoryCircular.team_id) == team_id,
-        )
-        .options(
-            selectinload(cast(Any, RegulatoryCircular.file)),
-            selectinload(cast(Any, RegulatoryCircular.repositories)),
-        )
+    circular = await circular_service.get_circular(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
     )
-    circular = result.scalar_one_or_none()
-    if circular is None:
-        raise CircularNotFound(str(circular_id))
     return CircularRead.model_validate(circular)
 
 

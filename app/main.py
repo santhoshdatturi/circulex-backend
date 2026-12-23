@@ -4,6 +4,7 @@ from typing import Any, AsyncGenerator, cast
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.a2a.server import mount_a2a_routes
 from app.api.error_handlers import register_error_handlers
 from app.api.router import api_router
 from app.core.config import settings
@@ -67,6 +68,7 @@ def create_app() -> FastAPI:
         return {"status": "ok", "service": "Circulex API"}
 
     application.include_router(api_router)
+    mount_a2a_routes(application)
     instrument_fastapi_app(application)
     return application
 

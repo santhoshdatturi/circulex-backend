@@ -1,8 +1,12 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any, Dict, Optional
 from uuid import UUID
 
 from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
 
 from app.core.constants import TeamRole
 from app.core.errors import (
@@ -12,48 +16,44 @@ from app.core.errors import (
     InvalidAuthenticationToken,
 )
 from app.core.security import (
+    is_a2a_agent_jwt,
+    verify_a2a_agent_jwt,
     verify_clerk_token,
     verify_pricing_admin,
     verify_sandbox_jwt,
 )
 from app.core.telemetry import set_span_attributes
+from app.models.agent_token import AgentToken
 
 security = HTTPBearer(auto_error=False)
 
 
-async def get_token_claims(
-    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)],
-) -> Dict[str, Any]:
-    """Statelessly verifies the Clerk Bearer JWT and returns its claims."""
-    if not credentials or not credentials.credentials:
-        raise AuthenticationRequired()
+@dataclass(frozen=True, slots=True)
+class AuthenticatedCaller:
+    """Verified Clerk caller identity, active team, and normalized team role."""
 
+    user_id: str
+    team_id: str
+    team_role: TeamRole
+
+
+async def verify_bearer_claims(token: str) -> Dict[str, Any]:
+    """Statelessly verifies a raw Clerk Bearer JWT and returns its claims."""
+    cleaned = token.strip()
+    if not cleaned:
+        raise AuthenticationRequired()
     try:
-        token_claims = await verify_clerk_token(credentials.credentials)
+        token_claims = await verify_clerk_token(cleaned)
     except ValueError as exc:
         raise InvalidAuthenticationToken() from exc
-
     if not token_claims.get("sub"):
         raise InvalidAuthenticationToken()
-
     set_span_attributes({"circulex.user_id": str(token_claims["sub"])})
     return token_claims
 
 
-async def get_current_user_id(
-    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
-) -> str:
-    """Returns the Clerk user ID (`sub`) directly from the verified JWT without a DB query."""
-    return str(token_claims["sub"])
-
-
-async def get_current_team_id(
-    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
-) -> str:
-    """
-    Returns the active Clerk Organization (Team) ID directly from the verified JWT.
-    Supports both Clerk v1 (`org_id`) and v2 (`o.id`) session claims.
-    """
+def extract_team_id_from_claims(token_claims: Dict[str, Any]) -> str:
+    """Extracts the active Clerk Organization (Team) ID from verified JWT claims."""
     org_claim = token_claims.get("o")
     team_id = token_claims.get("org_id") or (
         org_claim.get("id") if isinstance(org_claim, dict) else None
@@ -65,9 +65,7 @@ async def get_current_team_id(
     return resolved_team_id
 
 
-async def get_current_team_role(
-    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
-) -> TeamRole:
+def extract_team_role_from_claims(token_claims: Dict[str, Any]) -> TeamRole:
     """Extracts and normalizes the active team role from Clerk v1 or v2 JWT claims."""
     org_claim = token_claims.get("o")
     raw_role = token_claims.get("org_role") or (
@@ -86,6 +84,115 @@ async def get_current_team_role(
         raise Forbidden(f"Unsupported team role: {raw_role}") from exc
     set_span_attributes({"circulex.team_role": str(role)})
     return role
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+
+async def _verify_agent_token_claims(
+    raw_token: str,
+    *,
+    db: AsyncSession,
+) -> Dict[str, Any]:
+    try:
+        claims = verify_a2a_agent_jwt(raw_token)
+        token_uuid = UUID(str(claims["jti"]))
+    except (ValueError, KeyError) as exc:
+        raise InvalidAuthenticationToken("Invalid agent token.") from exc
+
+    team_id = extract_team_id_from_claims(claims)
+    record = (
+        await db.execute(
+            select(AgentToken).where(
+                col(AgentToken.id) == token_uuid,
+                col(AgentToken.team_id) == team_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if record is None or record.revoked_at is not None:
+        raise InvalidAuthenticationToken("Agent token has been revoked.")
+
+    now = datetime.now(UTC)
+    if _as_utc(record.expires_at) <= now:
+        raise InvalidAuthenticationToken("Agent token has expired.")
+
+    record.last_used_at = now
+    await db.flush()
+    return claims
+
+
+async def authenticate_authorization_header(
+    authorization: str | None,
+    *,
+    db: AsyncSession,
+) -> AuthenticatedCaller:
+    """
+    Authenticates an `Authorization: Bearer <token>` header for A2A handlers.
+    Supports both dashboard-issued Circulex A2A Agent JWTs and Clerk session JWTs.
+    """
+    if not authorization:
+        raise AuthenticationRequired()
+    scheme, _, token = authorization.strip().partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise InvalidAuthenticationToken("Authorization header must use Bearer scheme.")
+
+    raw_token = token.strip()
+    is_agent_token = is_a2a_agent_jwt(raw_token)
+    claims = (
+        await _verify_agent_token_claims(raw_token, db=db)
+        if is_agent_token
+        else await verify_bearer_claims(raw_token)
+    )
+    user_id = str(claims["sub"])
+    team_id = extract_team_id_from_claims(claims)
+    team_role = extract_team_role_from_claims(claims)
+    set_span_attributes(
+        {
+            "circulex.user_id": user_id,
+            "circulex.team_id": team_id,
+            "circulex.team_role": str(team_role),
+            "circulex.caller": "a2a_agent_token" if is_agent_token else "clerk_jwt",
+        }
+    )
+    return AuthenticatedCaller(
+        user_id=user_id,
+        team_id=team_id,
+        team_role=team_role,
+    )
+
+
+async def get_token_claims(
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)],
+) -> Dict[str, Any]:
+    """Statelessly verifies the Clerk Bearer JWT and returns its claims."""
+    if not credentials or not credentials.credentials:
+        raise AuthenticationRequired()
+    return await verify_bearer_claims(credentials.credentials)
+
+
+async def get_current_user_id(
+    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
+) -> str:
+    """Returns the Clerk user ID (`sub`) directly from the verified JWT without a DB query."""
+    return str(token_claims["sub"])
+
+
+async def get_current_team_id(
+    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
+) -> str:
+    """
+    Returns the active Clerk Organization (Team) ID directly from the verified JWT.
+    Supports both Clerk v1 (`org_id`) and v2 (`o.id`) session claims.
+    """
+    return extract_team_id_from_claims(token_claims)
+
+
+async def get_current_team_role(
+    token_claims: Annotated[Dict[str, Any], Depends(get_token_claims)],
+) -> TeamRole:
+    """Extracts and normalizes the active team role from Clerk v1 or v2 JWT claims."""
+    return extract_team_role_from_claims(token_claims)
 
 
 def require_team_roles(*allowed_roles: TeamRole):
