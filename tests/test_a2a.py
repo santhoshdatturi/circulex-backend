@@ -17,6 +17,13 @@ from app.core.security import create_a2a_agent_jwt
 from app.infrastructure.storage import operations as storage_ops
 from app.models.agent_token import AgentToken
 from app.models.circular import CircularStatus, RegulatoryCircular
+from app.models.mcp import (
+    McpServerRead,
+    McpServerStatus,
+    McpServerTestResponse,
+    McpToolInfo,
+)
+from app.services import mcp_service
 
 API = settings.API_V1_STR
 
@@ -72,10 +79,15 @@ async def test_agent_card_discovery_and_single_agent_skills(
         "list-circulars",
         "submit-circular",
         "retry-circular",
-        "get-sandbox-status",
         "get-compliance-report",
         "manage-parameter-proposal",
         "list-connected-resources",
+        "get-circular-usage",
+        "get-team-usage-summary",
+        "update-circular",
+        "get-file-download-url",
+        "test-mcp-server",
+        "manage-mcp-servers",
     }
     interfaces = {
         iface["protocolBinding"]: iface["url"]
@@ -95,7 +107,7 @@ async def test_agent_card_discovery_and_single_agent_skills(
     resolver = A2ACardResolver(client, base_url="http://test")
     resolved_card = await resolver.get_agent_card()
     assert resolved_card.name == "Circulex Compliance Orchestrator"
-    assert len(resolved_card.skills) == 9
+    assert len(resolved_card.skills) == 14
 
     # Legacy v0.3 /.well-known/agent.json alias is also discoverable
     legacy_resp = await client.get("/.well-known/agent.json")
@@ -120,7 +132,7 @@ async def test_a2a_capabilities_public_v1_and_v03_compat(
     task = v1_body["result"]["task"]
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
     data = _extract_artifact_data(v1_body)
-    assert len(data["skills"]) == 9
+    assert len(data["skills"]) == 14
 
     # A2A v0.3 JSON-RPC message/send compatibility (empty text defaults to capabilities)
     v03_resp = await client.post(
@@ -444,26 +456,6 @@ async def test_a2a_end_to_end_skills_and_rbac(
     assert cross_team.status_code == 200
     assert cross_team.json()["result"]["task"]["status"]["state"] == "TASK_STATE_FAILED"
 
-    # Inspect sandbox & usage via A2A
-    sandbox_resp = await client.post(
-        "/a2a",
-        headers={**analyst_headers, "A2A-Version": "1.0"},
-        json=_rpc_send_message(
-            parts=[
-                {
-                    "data": {
-                        "skill": "get-sandbox-status",
-                        "circular_id": circular_id,
-                    }
-                }
-            ]
-        ),
-    )
-    assert sandbox_resp.status_code == 200
-    sandbox_data = _extract_artifact_data(sandbox_resp.json())
-    assert sandbox_data["sandbox"]["circular_id"] == circular_id
-    assert sandbox_data["usage"]["circular_id"] == circular_id
-
     # Mock S3 compliance report & test natural-language report + Maker-Checker governance
     report_doc = {
         "circular_id": circular_id,
@@ -621,6 +613,204 @@ async def test_a2a_end_to_end_skills_and_rbac(
     assert retry_resp.status_code == 200
     retry_data = _extract_artifact_data(retry_resp.json())
     assert retry_data["circular"]["status"] == "queued"
+
+    # Inspect circular usage & team usage summary via A2A
+    circ_usage_resp = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {"data": {"skill": "get-circular-usage", "circular_id": circular_id}}
+            ]
+        ),
+    )
+    assert circ_usage_resp.status_code == 200
+    assert (
+        _extract_artifact_data(circ_usage_resp.json())["usage"]["circular_id"]
+        == circular_id
+    )
+
+    team_usage_resp = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "get-team-usage-summary"}}]),
+    )
+    assert team_usage_resp.status_code == 200
+    assert (
+        _extract_artifact_data(team_usage_resp.json())["summary"]["team_id"]
+        == "org_team_a"
+    )
+
+    # Update circular (analyst allowed, reviewer denied)
+    reviewer_update_denied = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "update-circular",
+                        "circular_id": circular_id,
+                        "notes": "Should fail",
+                    }
+                }
+            ]
+        ),
+    )
+    assert reviewer_update_denied.status_code == 200
+    assert (
+        reviewer_update_denied.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_FAILED"
+    )
+
+    update_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "update-circular",
+                        "circular_id": circular_id,
+                        "notes": "Updated via A2A",
+                    }
+                }
+            ]
+        ),
+    )
+    assert update_resp.status_code == 200
+    assert (
+        _extract_artifact_data(update_resp.json())["circular"]["notes"]
+        == "Updated via A2A"
+    )
+
+    # Get pre-signed file download URL via A2A
+    dl_resp = await client.post(
+        "/a2a",
+        headers={**reviewer_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "get-file-download-url", "file_id": file_id}}]
+        ),
+    )
+    assert dl_resp.status_code == 200
+    dl_data = _extract_artifact_data(dl_resp.json())
+    assert dl_data["file_id"] == file_id
+    assert dl_data["download_url"].startswith("https://")
+
+    # Manage & test MCP servers via A2A (admin only)
+    analyst_mcp_denied = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-mcp-servers",
+                        "action": "create",
+                        "name": "Denied MCP",
+                        "url": "https://mcp.example.com/sse",
+                    }
+                }
+            ]
+        ),
+    )
+    assert analyst_mcp_denied.status_code == 200
+    assert (
+        analyst_mcp_denied.json()["result"]["task"]["status"]["state"]
+        == "TASK_STATE_FAILED"
+    )
+
+    monkeypatch.setattr(
+        "app.core.security._resolve_host_ips",
+        lambda _host, _port: ["93.184.216.34"],
+    )
+
+    create_mcp_resp = await client.post(
+        "/a2a",
+        headers={**admin_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-mcp-servers",
+                        "action": "create",
+                        "name": "A2A Test MCP",
+                        "url": "https://mcp.example.com/sse",
+                    }
+                }
+            ]
+        ),
+    )
+    assert create_mcp_resp.status_code == 200
+    mcp_server_id = _extract_artifact_data(create_mcp_resp.json())["mcp_server"]["id"]
+
+    update_mcp_resp = await client.post(
+        "/a2a",
+        headers={**admin_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-mcp-servers",
+                        "action": "update",
+                        "server_id": mcp_server_id,
+                        "name": "A2A Test MCP Updated",
+                    }
+                }
+            ]
+        ),
+    )
+    assert update_mcp_resp.status_code == 200
+    update_mcp_data = _extract_artifact_data(update_mcp_resp.json())["mcp_server"]
+    assert update_mcp_data["name"] == "A2A Test MCP Updated"
+
+    tested_server = McpServerRead.model_validate(update_mcp_data).model_copy(
+        update={"status": McpServerStatus.CONNECTED}
+    )
+    monkeypatch.setattr(
+        mcp_service,
+        "test_mcp_server",
+        AsyncMock(
+            return_value=McpServerTestResponse(
+                server=tested_server,
+                server_name="A2A Test MCP Updated",
+                tools=[McpToolInfo(name="ping", description="Health check")],
+            )
+        ),
+    )
+    test_mcp_resp = await client.post(
+        "/a2a",
+        headers={**admin_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "test-mcp-server", "server_id": mcp_server_id}}]
+        ),
+    )
+    assert test_mcp_resp.status_code == 200
+    assert (
+        _extract_artifact_data(test_mcp_resp.json())["result"]["server"]["status"]
+        == "connected"
+    )
+
+    delete_mcp_resp = await client.post(
+        "/a2a",
+        headers={**admin_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-mcp-servers",
+                        "action": "delete",
+                        "server_id": mcp_server_id,
+                    }
+                }
+            ]
+        ),
+    )
+    assert delete_mcp_resp.status_code == 200
+    assert (
+        _extract_artifact_data(delete_mcp_resp.json())["deleted_server_id"]
+        == mcp_server_id
+    )
 
 
 async def test_dashboard_agent_tokens_inherit_role_expiry_and_revoke(

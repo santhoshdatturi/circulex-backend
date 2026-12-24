@@ -418,7 +418,7 @@ async def test_circular_upload_triggers_temporal_sandbox_and_webhooks(
     )
     monkeypatch.setattr(temporal_provider, "signal_pr_closed", signal_closed_mock)
 
-    admin_headers, repo_id, circular_data = await _setup_repo_and_create_circular(
+    _admin_headers, repo_id, circular_data = await _setup_repo_and_create_circular(
         client,
         user_id="clerk_user_1",
         team_id="org_team_1",
@@ -431,14 +431,16 @@ async def test_circular_upload_triggers_temporal_sandbox_and_webhooks(
     assert circular_data["status"] == "queued"
     start_wf_mock.assert_awaited_once()
 
-    # Fetch sandbox status
-    sandbox_resp = await client.get(
-        f"/v1/circulars/{circular_id}/sandbox",
-        headers=admin_headers,
-    )
-    assert sandbox_resp.status_code == 200
-    assert sandbox_resp.json()["status"] == "provisioning"
-    assert sandbox_resp.json()["temporal_task_queue"] == f"sandbox-{circular_id}"
+    # Verify sandbox record was created in provisioning state
+    sandbox_obj = (
+        await db_session.execute(
+            select(SandboxInstance).where(
+                col(SandboxInstance.billing_circular_id) == UUID(circular_id)
+            )
+        )
+    ).scalar_one()
+    assert sandbox_obj.status == SandboxStatus.PROVISIONING
+    assert sandbox_obj.temporal_task_queue == f"sandbox-{circular_id}"
 
     # Simulate PR opened by agent in DB so GitHub webhook can match it
     repo_obj = (

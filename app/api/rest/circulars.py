@@ -26,12 +26,10 @@ from app.models.compliance_report import (
     MakerSubmitRequest,
     ParameterProposalView,
 )
-from app.models.sandbox import SandboxInstance
 from app.models.usage import CircularUsageResponse
 from app.services import (
     circular_service,
     compliance_report_service,
-    sandbox_service,
     usage_service,
 )
 
@@ -132,18 +130,6 @@ async def delete_circular(
         db,
         circular_id=circular_id,
         team_id=team_id,
-    )
-
-
-@router.get("/{circular_id}/sandbox", response_model=SandboxInstance)
-async def get_circular_sandbox(
-    circular_id: UUID,
-    team_id: Annotated[str, Depends(get_current_team_id)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> SandboxInstance:
-    """Returns read-only EC2 sandbox status and metadata for a regulatory circular."""
-    return await sandbox_service.get_sandbox_by_circular(
-        db, circular_id=circular_id, team_id=team_id
     )
 
 

@@ -16,7 +16,7 @@ Canonical record of product, security, and infrastructure decisions governing `c
 - **Rationale:** Prevents silent orphan records in PostgreSQL. If Temporal is unreachable during circular creation, the request fails (`503 workflow_unavailable`) and rolls back the database transaction. On circular deletion, active workflows are signaled to terminate their EC2 sandbox before cleanup.
 
 ## 4. Automated Lifecycle Ownership (No Manual EC2 Controls)
-- **Decision:** End users cannot manually start, stop, or terminate EC2 instances. The API exposes only a read-only status endpoint (`GET /v1/circulars/{circular_id}/sandbox`).
+- **Decision:** End users cannot manually start, stop, or terminate EC2 instances, and no user-facing sandbox status endpoint is exposed.
 - **Rationale:** Ensures EC2 lifecycle state remains strictly synchronized with Temporal workflow state and GitHub PR events.
 
 ## 5. Multi-Tenant Storage & Least-Privilege Access

@@ -136,18 +136,6 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "get_sandbox_status",
-        "description": "Get ephemeral EC2 sandbox status and compute/AI usage billing breakdown for a circular.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "circular_id": {"type": "string", "description": "Circular UUID."},
-            },
-            "required": ["circular_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
         "name": "get_compliance_report",
         "description": "Retrieve parsed clauses, obligation mappings, parameter changes, and Maker-Checker proposals for a circular.",
         "parameters": {
@@ -192,6 +180,102 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_circular_usage",
+        "description": "Get EC2 compute, EBS storage, and AI model token billing breakdown for a regulatory circular.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_team_usage_summary",
+        "description": "Get team-wide unsettled and settled EC2 compute, EBS storage, and AI usage billing summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_circular",
+        "description": "Update metadata (title, regulator, reference_number, notes, or repository_ids) on an existing circular.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+                "title": {"type": "string"},
+                "regulator": {"type": "string"},
+                "reference_number": {"type": "string"},
+                "notes": {"type": "string"},
+                "repository_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_file_download_url",
+        "description": "Generate a pre-signed S3 GET URL for downloading a stored file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Stored file UUID."},
+            },
+            "required": ["file_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "test_mcp_server",
+        "description": "Run a connectivity test against a configured team MCP server (admin only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "string", "description": "MCP server UUID."},
+            },
+            "required": ["server_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "manage_mcp_servers",
+        "description": "Create, update, delete, or test a team remote MCP server connection (admin only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "update", "delete", "test"],
+                },
+                "server_id": {
+                    "type": "string",
+                    "description": "MCP server UUID (required for update, delete, test).",
+                },
+                "name": {"type": "string"},
+                "url": {"type": "string"},
+                "transport": {
+                    "type": "string",
+                    "enum": ["streamable_http", "sse"],
+                },
+                "auth_type": {
+                    "type": "string",
+                    "enum": ["none", "bearer", "api_key", "oauth2_client_credentials"],
+                },
+                "auth_config": {"type": "object"},
+                "is_active": {"type": "boolean"},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
     },

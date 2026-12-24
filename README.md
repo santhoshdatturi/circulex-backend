@@ -102,11 +102,11 @@ All application routes are mounted under `settings.API_V1_STR` (plus `/health` a
 
 - **Dev Auth**: `POST /auth/session` *(active in `development` / `local` / `test`)*
 - **Files**: `GET /files`, `POST /files/upload-url`, `GET /files/{file_id}/download-url`, `DELETE /files/{file_id}`
-- **Circulars**: `GET /circulars`, `POST /circulars`, `GET /circulars/{circular_id}`, `PATCH /circulars/{circular_id}`, `DELETE /circulars/{circular_id}`, `POST /circulars/{circular_id}/retry`, `GET /circulars/{circular_id}/sandbox`, `GET /circulars/{circular_id}/usage`, `GET /circulars/{circular_id}/report`, Maker-Checker parameter proposals
+- **Circulars**: `GET /circulars`, `POST /circulars`, `GET /circulars/{circular_id}`, `PATCH /circulars/{circular_id}`, `DELETE /circulars/{circular_id}`, `POST /circulars/{circular_id}/retry`, `GET /circulars/{circular_id}/usage`, `GET /circulars/{circular_id}/report`, Maker-Checker parameter proposals
 - **Agent Tokens**: `GET /agent-tokens`, `POST /agent-tokens` (mints A2A Bearer JWTs inheriting caller role, or `org:admin`/`org:analyst`/`org:reviewer` when called by an admin), `DELETE /agent-tokens/{token_id}`
 - **GitHub App & Repos**: `GET /github/install-url`, `POST /github/installations/callback`, `GET /github/installations`, `GET /github/installations/{installation_id}/available-repositories`, `DELETE /github/installations/{installation_id}`, `POST /github/repositories`, `GET /github/repositories`, `PATCH /github/repositories/{repository_id}`, `DELETE /github/repositories/{repository_id}`
 - **A2A Protocol (Root-Mounted)**:
-  - `GET /.well-known/agent-card.json` (and legacy `GET /.well-known/agent.json`): Public Agent Card publishing all 9 Circulex skills
+  - `GET /.well-known/agent-card.json` (and legacy `GET /.well-known/agent.json`): Public Agent Card publishing all 14 Circulex skills
   - `POST /a2a` (JSON-RPC 2.0) & `POST /a2a/message:send` (HTTP+JSON REST): Single-endpoint A2A execution supporting structured JSON (`{"skill": "..."}`) and natural-language routing, authenticated via `Authorization: Bearer <agent-token>` (except public `capabilities`)
 - **Webhooks**:
   - `POST /webhooks/clerk` (Svix-verified Clerk user/team sync)

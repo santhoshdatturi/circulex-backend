@@ -114,22 +114,6 @@ def build_circulex_skills() -> list[AgentSkill]:
             security_requirements=bearer_requirement,
         ),
         AgentSkill(
-            id="get-sandbox-status",
-            name="Inspect Sandbox & Usage Breakdown",
-            description=(
-                "Retrieves the active or historical ephemeral EC2 sandbox status, attempt "
-                "history, and compute/AI token billing breakdown for a regulatory circular."
-            ),
-            tags=["sandbox", "ec2", "usage", "billing", "telemetry"],
-            examples=[
-                '{"skill": "get-sandbox-status", "circular_id": "<uuid>"}',
-                "Check sandbox status for <uuid>",
-            ],
-            input_modes=["application/json", "text/plain"],
-            output_modes=["application/json", "text/plain"],
-            security_requirements=bearer_requirement,
-        ),
-        AgentSkill(
             id="get-compliance-report",
             name="Retrieve Compliance Report & Proposals",
             description=(
@@ -182,6 +166,108 @@ def build_circulex_skills() -> list[AgentSkill]:
             examples=[
                 '{"skill": "list-connected-resources"}',
                 "List connected repositories and MCP servers",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="get-circular-usage",
+            name="Inspect Circular Usage & Billing",
+            description=(
+                "Retrieves the EC2 compute, EBS storage, and AI model token billing "
+                "breakdown for a regulatory circular."
+            ),
+            tags=["usage", "billing", "ec2", "ai-tokens", "circulars"],
+            examples=[
+                '{"skill": "get-circular-usage", "circular_id": "<uuid>"}',
+                "Get usage and billing breakdown for circular <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="get-team-usage-summary",
+            name="Get Team Usage Summary",
+            description=(
+                "Retrieves the team-wide unsettled and settled EC2 compute, EBS storage, "
+                "and AI usage billing summary, including retained deleted circulars."
+            ),
+            tags=["usage", "billing", "summary", "team"],
+            examples=[
+                '{"skill": "get-team-usage-summary"}',
+                "Show team usage and billing summary",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="update-circular",
+            name="Update Regulatory Circular",
+            description=(
+                "Updates metadata (title, regulator, reference_number, notes, or target "
+                "repository_ids) on an existing regulatory circular."
+            ),
+            tags=["circulars", "update", "metadata"],
+            examples=[
+                (
+                    '{"skill": "update-circular", "circular_id": "<uuid>", '
+                    '"title": "Updated Circular Title", "notes": "Reviewed"}'
+                ),
+                "Update notes on circular <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="get-file-download-url",
+            name="Get File Download URL",
+            description=(
+                "Generates a pre-signed S3 GET URL for downloading a stored circular or "
+                "report file belonging to the team."
+            ),
+            tags=["files", "s3", "download"],
+            examples=[
+                '{"skill": "get-file-download-url", "file_id": "<uuid>"}',
+                "Get download URL for file <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="test-mcp-server",
+            name="Test MCP Server Connection",
+            description=(
+                "Runs a connectivity and handshake health check against a configured "
+                "team MCP server (admin only)."
+            ),
+            tags=["mcp", "health", "connectivity", "admin"],
+            examples=[
+                '{"skill": "test-mcp-server", "server_id": "<uuid>"}',
+                "Test MCP server <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
+            id="manage-mcp-servers",
+            name="Manage Team MCP Servers",
+            description=(
+                "Creates, updates, deletes, or tests team remote MCP server "
+                "connections (admin only)."
+            ),
+            tags=["mcp", "configuration", "admin"],
+            examples=[
+                (
+                    '{"skill": "manage-mcp-servers", "action": "create", '
+                    '"name": "Core Banking MCP", "url": "https://mcp.bank.internal/sse"}'
+                ),
+                '{"skill": "manage-mcp-servers", "action": "delete", "server_id": "<uuid>"}',
             ],
             input_modes=["application/json", "text/plain"],
             output_modes=["application/json", "text/plain"],

@@ -16,6 +16,7 @@ from google.protobuf.struct_pb2 import Struct, Value
 from google.protobuf.timestamp_pb2 import Timestamp
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 from sqlmodel import col, select
@@ -37,10 +38,16 @@ from app.core.errors import (
     AppError,
     AuthenticationError,
     Forbidden,
+    McpServerNotFound,
     ValidationFailed,
 )
 from app.infrastructure.database import get_db_session
-from app.models.circular import CircularCreate, CircularRead, CircularStatus
+from app.models.circular import (
+    CircularCreate,
+    CircularRead,
+    CircularStatus,
+    CircularUpdate,
+)
 from app.models.compliance_report import (
     ApplyProposalRequest,
     CheckerDecisionRequest,
@@ -48,17 +55,23 @@ from app.models.compliance_report import (
 )
 from app.models.file import FileUploadRequest, FileUploadResponse, StoredFile
 from app.models.github import ConnectedRepository
-from app.models.mcp import McpServer, McpServerRead
+from app.models.mcp import (
+    McpServer,
+    McpServerCreate,
+    McpServerRead,
+    McpServerUpdate,
+)
 from app.services import (
     circular_service,
     compliance_report_service,
-    sandbox_service,
+    mcp_service,
     storage_service,
     usage_service,
 )
 
 logger = logging.getLogger(__name__)
 
+_ADMIN_ROLES = (TeamRole.ADMIN,)
 _ANALYST_ROLES = (TeamRole.ADMIN, TeamRole.ANALYST)
 _REVIEWER_ROLES = (TeamRole.ADMIN, TeamRole.REVIEWER)
 
@@ -204,10 +217,17 @@ class CirculexAgentExecutor(AgentExecutor):
             "list-circulars": _SkillSpec(self._handle_list_circulars),
             "submit-circular": _SkillSpec(self._handle_submit_circular, _ANALYST_ROLES),
             "retry-circular": _SkillSpec(self._handle_retry_circular, _ANALYST_ROLES),
-            "get-sandbox-status": _SkillSpec(self._handle_sandbox_status),
             "get-compliance-report": _SkillSpec(self._handle_compliance_report),
             "manage-parameter-proposal": _SkillSpec(self._handle_manage_proposal),
             "list-connected-resources": _SkillSpec(self._handle_list_resources),
+            "get-circular-usage": _SkillSpec(self._handle_circular_usage),
+            "get-team-usage-summary": _SkillSpec(self._handle_team_usage_summary),
+            "update-circular": _SkillSpec(self._handle_update_circular, _ANALYST_ROLES),
+            "get-file-download-url": _SkillSpec(self._handle_file_download_url),
+            "test-mcp-server": _SkillSpec(self._handle_test_mcp_server, _ADMIN_ROLES),
+            "manage-mcp-servers": _SkillSpec(
+                self._handle_manage_mcp_servers, _ADMIN_ROLES
+            ),
         }
 
     @asynccontextmanager
@@ -473,31 +493,6 @@ class CirculexAgentExecutor(AgentExecutor):
             f"Restarted sandbox processing for circular '{circular.title}' ({circular.id}).",
         )
 
-    async def _handle_sandbox_status(
-        self,
-        db: AsyncSession,
-        caller: AuthenticatedCaller,
-        params: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
-        circular_id = _require_uuid(params, "circular_id")
-        sandbox = await sandbox_service.get_sandbox_by_circular(
-            db,
-            circular_id=circular_id,
-            team_id=caller.team_id,
-        )
-        usage = await usage_service.get_circular_usage(
-            db,
-            circular_id=circular_id,
-            team_id=caller.team_id,
-        )
-        return (
-            {
-                "sandbox": sandbox.model_dump(mode="json"),
-                "usage": usage.model_dump(mode="json"),
-            },
-            f"Sandbox for circular {circular_id} is '{sandbox.status}' (attempt {sandbox.attempt_number}).",
-        )
-
     async def _handle_compliance_report(
         self,
         db: AsyncSession,
@@ -644,4 +639,199 @@ class CirculexAgentExecutor(AgentExecutor):
                 f"Team '{caller.team_id}' has {len(repos)} repository/repositories, "
                 f"{len(mcp_servers)} MCP server(s), and {len(files)} file(s)."
             ),
+        )
+
+    async def _handle_circular_usage(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        circular_id = _require_uuid(params, "circular_id")
+        usage = await usage_service.get_circular_usage(
+            db,
+            circular_id=circular_id,
+            team_id=caller.team_id,
+        )
+        return (
+            {"usage": usage.model_dump(mode="json")},
+            (
+                f"Circular {circular_id} total cost is ${usage.total_cost_usd} "
+                f"(outstanding=${usage.outstanding_cost_usd}, "
+                f"settled=${usage.settled_cost_usd})."
+            ),
+        )
+
+    async def _handle_team_usage_summary(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        _params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        summary = await usage_service.get_team_usage_summary(
+            db,
+            team_id=caller.team_id,
+        )
+        return (
+            {"summary": summary.model_dump(mode="json")},
+            (
+                f"Team '{caller.team_id}' usage summary: "
+                f"total=${summary.total_cost_usd}, "
+                f"outstanding=${summary.outstanding_cost_usd}, "
+                f"settled=${summary.settled_cost_usd}."
+            ),
+        )
+
+    async def _handle_update_circular(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        circular_id = _require_uuid(params, "circular_id")
+        raw_update = {
+            key: params[key]
+            for key in (
+                "title",
+                "regulator",
+                "reference_number",
+                "notes",
+                "repository_ids",
+            )
+            if key in params
+        }
+        payload = _validate_model(CircularUpdate, raw_update, label="circular update")
+        updated = await circular_service.update_circular(
+            db,
+            circular_id=circular_id,
+            team_id=caller.team_id,
+            payload=payload,
+        )
+        data = CircularRead.model_validate(updated).model_dump(mode="json")
+        return (
+            {"circular": data},
+            f"Updated circular '{updated.title}' ({updated.id}).",
+        )
+
+    async def _handle_file_download_url(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        file_id = _require_uuid(params, "file_id")
+        download_url = await storage_service.generate_download_url(
+            db,
+            file_id=file_id,
+            team_id=caller.team_id,
+        )
+        return (
+            {"file_id": str(file_id), "download_url": download_url},
+            f"Generated pre-signed download URL for file {file_id}.",
+        )
+
+    async def _handle_test_mcp_server(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        server_id = _require_uuid(params, "server_id")
+        result = await mcp_service.test_mcp_server(
+            db,
+            team_id=caller.team_id,
+            server_id=server_id,
+        )
+        return (
+            {"result": result.model_dump(mode="json")},
+            f"MCP server {server_id} test status: '{result.server.status}'.",
+        )
+
+    async def _handle_manage_mcp_servers(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        action = str(params.get("action") or "").strip().lower()
+        if action == "test":
+            return await self._handle_test_mcp_server(db, caller, params)
+
+        if action == "create":
+            raw_create = {
+                key: params[key]
+                for key in (
+                    "name",
+                    "url",
+                    "transport",
+                    "auth_type",
+                    "auth_config",
+                    "is_active",
+                )
+                if key in params
+            }
+            payload = _validate_model(
+                McpServerCreate, raw_create, label="MCP server create"
+            )
+            server = await mcp_service.create_mcp_server(
+                db,
+                team_id=caller.team_id,
+                user_id=caller.user_id,
+                payload=payload,
+            )
+            data = McpServerRead.model_validate(server).model_dump(mode="json")
+            return (
+                {"mcp_server": data},
+                f"Created MCP server '{server.name or server.url}' ({server.id}).",
+            )
+
+        if action == "update":
+            server_id = _require_uuid(params, "server_id")
+            raw_update = {
+                key: params[key]
+                for key in (
+                    "name",
+                    "url",
+                    "transport",
+                    "auth_type",
+                    "auth_config",
+                    "is_active",
+                )
+                if key in params
+            }
+            payload = _validate_model(
+                McpServerUpdate, raw_update, label="MCP server update"
+            )
+            server = await mcp_service.update_mcp_server(
+                db,
+                team_id=caller.team_id,
+                server_id=server_id,
+                payload=payload,
+            )
+            data = McpServerRead.model_validate(server).model_dump(mode="json")
+            return (
+                {"mcp_server": data},
+                f"Updated MCP server '{server.name or server.url}' ({server.id}).",
+            )
+
+        if action == "delete":
+            server_id = _require_uuid(params, "server_id")
+            stmt = (
+                sa_delete(McpServer)
+                .where(
+                    col(McpServer.id) == server_id,
+                    col(McpServer.team_id) == caller.team_id,
+                )
+                .returning(col(McpServer.id))
+            )
+            deleted_id = (await db.execute(stmt)).scalar_one_or_none()
+            if deleted_id is None:
+                raise McpServerNotFound(str(server_id))
+            return (
+                {"deleted_server_id": str(server_id)},
+                f"Deleted MCP server {server_id}.",
+            )
+
+        raise ValidationFailed(
+            "'action' must be one of 'create', 'update', 'delete', or 'test'."
         )

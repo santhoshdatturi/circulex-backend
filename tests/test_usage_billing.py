@@ -54,14 +54,15 @@ async def test_ec2_compute_intervals_ebs_and_ai_usage_lifecycle(
     circular_uuid = UUID(circular_id)
 
     # Verify SandboxInstance has no stopped_at field and starts at attempt 1
-    sandbox_resp = await client.get(
-        f"/v1/circulars/{circular_id}/sandbox",
-        headers=admin_headers,
-    )
-    assert sandbox_resp.status_code == 200
-    sandbox_json = sandbox_resp.json()
-    assert "stopped_at" not in sandbox_json
-    assert sandbox_json["attempt_number"] == 1
+    sandbox_obj = (
+        await db_session.execute(
+            select(SandboxInstance).where(
+                col(SandboxInstance.billing_circular_id) == circular_uuid
+            )
+        )
+    ).scalar_one()
+    assert not hasattr(sandbox_obj, "stopped_at")
+    assert sandbox_obj.attempt_number == 1
 
     # Mock EC2 provider calls for provision -> running -> stop -> start -> terminate
     monkeypatch.setattr(

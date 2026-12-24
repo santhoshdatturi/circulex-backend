@@ -42,6 +42,10 @@ async def verify_bearer_claims(token: str) -> Dict[str, Any]:
     cleaned = token.strip()
     if not cleaned:
         raise AuthenticationRequired()
+    if is_a2a_agent_jwt(cleaned):
+        raise InvalidAuthenticationToken(
+            "A2A agent tokens cannot be used on REST API endpoints."
+        )
     try:
         token_claims = await verify_clerk_token(cleaned)
     except ValueError as exc:
