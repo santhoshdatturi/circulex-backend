@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 class CircularStatus(StrEnum):
     UPLOADED = "uploaded"
+    INGESTING = "ingesting"
     QUEUED = "queued"
     PROCESSING = "processing"
     AWAITING_REVIEW = "awaiting_review"
@@ -44,9 +45,14 @@ class RegulatoryCircular(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
     team_id: str = Field(foreign_key="teams.id", index=True, nullable=False)
     uploaded_by_id: str = Field(foreign_key="users.id", index=True, nullable=False)
-    file_id: UUID = Field(
-        foreign_key="stored_files.id", unique=True, index=True, nullable=False
+    file_id: Optional[UUID] = Field(
+        default=None,
+        foreign_key="stored_files.id",
+        unique=True,
+        index=True,
+        nullable=True,
     )
+    source_url: Optional[str] = Field(default=None, max_length=2048)
     title: str = Field(min_length=1, max_length=255)
     regulator: Optional[str] = Field(default=None, max_length=120)
     reference_number: Optional[str] = Field(default=None, max_length=120)
@@ -173,8 +179,9 @@ class CircularRead(BaseModel):
     regulator: Optional[str] = None
     reference_number: Optional[str] = None
     notes: Optional[str] = None
-    file_id: UUID
+    file_id: Optional[UUID] = None
     file: Optional[StoredFile] = None
+    source_url: Optional[str] = None
     status: CircularStatus
     temporal_workflow_id: Optional[str] = None
     repositories: List[CircularRepositoryRead] = PydanticField(default_factory=list)

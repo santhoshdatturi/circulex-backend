@@ -10,9 +10,11 @@ import pytest
 from a2a.client.card_resolver import A2ACardResolver
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from temporalio.exceptions import ApplicationError
 
 from app.core.config import settings
 from app.core.constants import TeamRole
+from app.core.errors import DependencyUnavailable
 from app.core.security import create_a2a_agent_jwt
 from app.infrastructure.storage import operations as storage_ops
 from app.models.agent_token import AgentToken
@@ -24,6 +26,10 @@ from app.models.mcp import (
     McpToolInfo,
 )
 from app.services import mcp_service
+from app.workflows import activities as workflow_activities
+from app.workflows.contracts import UpdateCircularStatusInput, UrlIngestionWorkflowInput
+from app.workflows.url_ingestion_workflow import CircularUrlIngestionWorkflow
+from tests import conftest as test_conftest
 
 API = settings.API_V1_STR
 
@@ -1298,8 +1304,34 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
     monkeypatch.setattr(
         "app.services.url_ingestion_service.httpx.AsyncClient", FakeUrlClient
     )
+    monkeypatch.setattr(
+        workflow_activities,
+        "async_session_factory",
+        test_conftest.test_async_session_factory,
+    )
 
-    # 1. HTML public URL via A2A submit-circular (auto-extracts title + converts HTML -> Markdown)
+    async def _run_queued_ingestion(circular_payload: dict[str, Any]) -> dict[str, Any]:
+        assert circular_payload["status"] == "ingesting"
+        assert circular_payload["file_id"] is None
+        assert (
+            circular_payload["temporal_workflow_id"]
+            == f"circular-ingest-{circular_payload['id']}"
+        )
+        fake_client = mock_temporal.return_value
+        last_call = fake_client.start_workflow.call_args
+        assert last_call is not None
+        assert last_call.args[0] == CircularUrlIngestionWorkflow.run
+        wf_input = last_call.args[1]
+        assert isinstance(wf_input, UrlIngestionWorkflowInput)
+        await workflow_activities.ingest_circular_url_and_start_sandbox(wf_input)
+        get_resp = await client.get(
+            f"{API}/circulars/{circular_payload['id']}",
+            headers=analyst_headers,
+        )
+        assert get_resp.status_code == 200
+        return get_resp.json()
+
+    # 1. HTML public URL via A2A submit-circular (returns immediately as ingesting, then activity extracts title + Markdown)
     html_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0"
     html_resp = await client.post(
         "/a2a",
@@ -1319,7 +1351,9 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
     assert html_resp.status_code == 200
     html_body = html_resp.json()
     assert html_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
-    html_circular = _extract_artifact_data(html_body)["circular"]
+    queued_html_circular = _extract_artifact_data(html_body)["circular"]
+    assert queued_html_circular["source_url"] == html_url
+    html_circular = await _run_queued_ingestion(queued_html_circular)
     assert (
         html_circular["title"] == "Reserve Bank of India - KYC Master Direction Update"
     )
@@ -1350,7 +1384,9 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
     assert bare_url_resp.status_code == 200
     bare_body = bare_url_resp.json()
     assert bare_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
-    pdf_circular = _extract_artifact_data(bare_body)["circular"]
+    pdf_circular = await _run_queued_ingestion(
+        _extract_artifact_data(bare_body)["circular"]
+    )
     assert pdf_circular["file"]["content_type"] == "application/pdf"
     assert (
         pdf_circular["file"]["filename"] == "NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF"
@@ -1370,7 +1406,7 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         json={"source_url": npci_url, "regulator": "NPCI"},
     )
     assert rest_resp.status_code == 201
-    rest_circular = rest_resp.json()
+    rest_circular = await _run_queued_ingestion(rest_resp.json())
     assert rest_circular["regulator"] == "NPCI"
     assert rest_circular["file"]["content_type"] == "application/pdf"
     assert rest_circular["status"] == "queued"
@@ -1382,7 +1418,7 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         json={"source_url": "https://rbi.org.in/legacy-table", "regulator": "RBI"},
     )
     assert legacy_resp.status_code == 201
-    legacy_circular = legacy_resp.json()
+    legacy_circular = await _run_queued_ingestion(legacy_resp.json())
     assert legacy_circular["title"] == "RBI Legacy Circular"
     assert legacy_circular["file"]["content_type"] == "text/markdown"
     assert mock_s3["upload"].await_args is not None
@@ -1396,15 +1432,15 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         json={"source_url": "https://rbi.org.in/plain-notice", "title": "Cyber Notice"},
     )
     assert plain_resp.status_code == 201
-    plain_circular = plain_resp.json()
+    plain_circular = await _run_queued_ingestion(plain_resp.json())
+    assert plain_circular["title"] == "Cyber Notice"
     assert plain_circular["file"]["content_type"] == "text/plain"
     assert plain_circular["file"]["filename"].endswith(".txt")
 
-    # 5. SSRF blocking: private IP, non-HTTPS, and redirect to AWS metadata IP
+    # 5. Synchronous SSRF blocking on private host and non-HTTPS URLs
     for bad_url in (
         "https://internal.corp/secret.pdf",
         "http://rbi.org.in/insecure.pdf",
-        "https://rbi.org.in/redirect-to-private",
     ):
         ssrf_resp = await client.post(
             "/a2a",
@@ -1420,15 +1456,63 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         assert error_data["code"] == "validation_failed"
         assert "disallowed public URL" in error_data["message"]
 
-    # 6. Cleanup uploaded S3 object if Temporal fails after upload
+    # 6. Redirect-to-private SSRF fails as non-retryable during ingestion activity
+    redirect_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": "https://rbi.org.in/redirect-to-private"},
+    )
+    assert redirect_resp.status_code == 201
+    redirect_queued = redirect_resp.json()
+    redirect_wf_input = mock_temporal.return_value.start_workflow.call_args.args[1]
+
+    with pytest.raises(ApplicationError) as exc_info:
+        await workflow_activities.ingest_circular_url_and_start_sandbox(
+            redirect_wf_input
+        )
+    assert exc_info.value.non_retryable is True
+
+    # Mark failed (as CircularUrlIngestionWorkflow's except block does) and verify retry restarts URL ingestion
+    await workflow_activities.update_circular_status(
+        UpdateCircularStatusInput(
+            circular_id=redirect_queued["id"],
+            status="failed",
+            error_message="Disallowed redirect",
+        )
+    )
+    retry_resp = await client.post(
+        f"{API}/circulars/{redirect_queued['id']}/retry",
+        headers=analyst_headers,
+    )
+    assert retry_resp.status_code == 200
+    assert retry_resp.json()["status"] == "ingesting"
+
+    # Delete while in INGESTING state cancels the ingestion workflow without touching S3
     delete_calls_before = mock_s3["delete"].await_count
-    mock_temporal.side_effect = RuntimeError("Temporal unreachable")
-    fail_resp = await client.post(
+    del_resp = await client.delete(
+        f"{API}/circulars/{redirect_queued['id']}",
+        headers=analyst_headers,
+    )
+    assert del_resp.status_code == 204
+    assert mock_s3["delete"].await_count == delete_calls_before
+    mock_temporal.return_value.get_workflow_handle.assert_any_call(
+        f"circular-ingest-{redirect_queued['id']}"
+    )
+    mock_temporal.return_value.get_workflow_handle.return_value.cancel.assert_awaited()
+
+    # 7. Cleanup uploaded S3 object if starting sandbox workflow fails during ingestion activity
+    retryable_resp = await client.post(
         f"{API}/circulars",
         headers=analyst_headers,
         json={"source_url": pdf_url, "title": "Should Roll Back"},
     )
-    assert fail_resp.status_code == 503
+    assert retryable_resp.status_code == 201
+    rollback_wf_input = mock_temporal.return_value.start_workflow.call_args.args[1]
+    mock_temporal.side_effect = RuntimeError("Temporal unreachable")
+    with pytest.raises(DependencyUnavailable):
+        await workflow_activities.ingest_circular_url_and_start_sandbox(
+            rollback_wf_input
+        )
     assert mock_s3["delete"].await_count == delete_calls_before + 1
     assert mock_s3["delete"].await_args is not None
     assert (
@@ -1436,3 +1520,11 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         .await_args.kwargs["object_key"]
         .endswith("_NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF")
     )
+
+    # Initial POST /v1/circulars also returns 503 when Temporal is unavailable
+    fail_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": pdf_url, "title": "Temporal Down"},
+    )
+    assert fail_resp.status_code == 503

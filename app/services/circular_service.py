@@ -1,5 +1,4 @@
 import logging
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -21,7 +20,6 @@ from app.core.errors import (
     ValidationFailed,
 )
 from app.infrastructure.providers import temporal as temporal_provider
-from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
 from app.models.circular import (
     CircularCreate,
@@ -34,15 +32,18 @@ from app.models.circular import (
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
 from app.services import (
+    auth_service,
     sandbox_service,
     storage_service,
     url_ingestion_service,
     usage_service,
 )
+from app.workflows.contracts import UrlIngestionWorkflowInput
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_CIRCULAR_STATUSES = (
+    CircularStatus.INGESTING,
     CircularStatus.QUEUED,
     CircularStatus.PROCESSING,
     CircularStatus.PR_OPEN,
@@ -132,60 +133,16 @@ async def get_circular(
     return circular
 
 
-@dataclass(frozen=True, slots=True)
-class _ResolvedCircularSource:
-    file_id: UUID
-    title: str
-    s3_object_key: str
-    uploaded_object_key: str | None = None
-
-
-async def _cleanup_orphaned_circular_upload(object_key: str | None) -> None:
-    if object_key is None:
-        return
-    try:
-        await storage_ops.delete(scope=StorageScope.CIRCULAR, object_key=object_key)
-    except Exception:
-        logger.warning(
-            "Failed to clean up uploaded circular object_key=%s after create failure",
-            object_key,
-        )
-
-
-async def _resolve_circular_source(
+async def _activate_uploaded_file(
     db: AsyncSession,
     *,
+    file_id: UUID,
     team_id: str,
-    user_id: str,
-    payload: CircularCreate,
-) -> _ResolvedCircularSource:
-    resolved_title = (payload.title or "").strip()
-    if payload.source_url is not None:
-        fetched = await url_ingestion_service.fetch_circular_from_url(
-            payload.source_url
-        )
-        stored_file = await storage_service.create_uploaded_file_from_bytes(
-            db,
-            team_id=team_id,
-            user_id=user_id,
-            filename=fetched.filename,
-            mime_type=fetched.mime_type,
-            data=fetched.data,
-            scope=StorageScope.CIRCULAR,
-            is_active=True,
-        )
-        return _ResolvedCircularSource(
-            file_id=stored_file.id,
-            title=resolved_title or fetched.inferred_title,
-            s3_object_key=f"{StorageScope.CIRCULAR.value}/{stored_file.object_key}",
-            uploaded_object_key=stored_file.object_key,
-        )
-
-    assert payload.file_id is not None
+) -> str:
     activate_stmt = (
         sa_update(StoredFile)
         .where(
-            col(StoredFile.id) == payload.file_id,
+            col(StoredFile.id) == file_id,
             col(StoredFile.team_id) == team_id,
             col(StoredFile.is_active).is_(False),
         )
@@ -197,13 +154,44 @@ async def _resolve_circular_source(
         raise ValidationFailed(
             "Uploaded file not found for this team or already linked.",
             code=ErrorCode.INVALID_FILE_STATE,
-            context={"file_id": str(payload.file_id)},
+            context={"file_id": str(file_id)},
         )
-    return _ResolvedCircularSource(
-        file_id=payload.file_id,
-        title=resolved_title,
-        s3_object_key=f"{StorageScope.CIRCULAR.value}/{object_key}",
+    return f"{StorageScope.CIRCULAR.value}/{object_key}"
+
+
+async def _start_url_ingestion_workflow(
+    db: AsyncSession,
+    *,
+    circular: RegulatoryCircular,
+    user_id: str,
+    source_url: str,
+    preserve_title: bool,
+    repository_ids: list[UUID],
+) -> None:
+    payload = UrlIngestionWorkflowInput(
+        circular_id=str(circular.id),
+        team_id=circular.team_id,
+        user_id=user_id,
+        source_url=source_url,
+        preserve_title=preserve_title,
+        repository_ids=[str(repo_id) for repo_id in repository_ids],
     )
+    try:
+        workflow_id = await temporal_provider.start_url_ingestion_workflow(payload)
+    except Exception as exc:
+        logger.exception(
+            "Failed to start URL ingestion workflow for circular_id=%s", circular.id
+        )
+        raise DependencyUnavailable(
+            "Workflow orchestration service is temporarily unavailable.",
+            code=ErrorCode.WORKFLOW_UNAVAILABLE,
+        ) from exc
+
+    circular.status = CircularStatus.INGESTING
+    circular.temporal_workflow_id = workflow_id
+    circular.updated_at = datetime.now(UTC)
+    db.add(circular)
+    await db.flush()
 
 
 async def create_circular(
@@ -213,7 +201,7 @@ async def create_circular(
     user_id: str,
     payload: CircularCreate,
 ) -> RegulatoryCircular:
-    """Confirms an uploaded S3 file (or ingests a public URL) and creates a RegulatoryCircular."""
+    """Confirms an uploaded S3 file or queues async URL ingestion for a RegulatoryCircular."""
     deduped_repo_ids = list(dict.fromkeys(payload.repository_ids))
     target_repos = await sandbox_service.load_target_repositories(
         db, team_id=team_id, repository_ids=deduped_repo_ids
@@ -223,17 +211,40 @@ async def create_circular(
     if missing:
         raise RepositoryNotFound(str(missing[0]))
 
-    source = await _resolve_circular_source(
-        db, team_id=team_id, user_id=user_id, payload=payload
+    user_title = (payload.title or "").strip()
+    base_fields = payload.model_dump(
+        exclude={"repository_ids", "file_id", "source_url", "title"}
     )
+    s3_object_key: str | None = None
 
-    try:
+    if payload.source_url is not None:
+        normalized_url = url_ingestion_service.validate_public_circular_url(
+            payload.source_url
+        )
+        await auth_service.ensure_user_and_team_exist(
+            db, user_id=user_id, team_id=team_id
+        )
         circular = RegulatoryCircular(
-            **payload.model_dump(
-                exclude={"repository_ids", "file_id", "source_url", "title"}
-            ),
-            title=source.title,
-            file_id=source.file_id,
+            **base_fields,
+            title=user_title
+            or url_ingestion_service.infer_fallback_title_from_url(normalized_url),
+            file_id=None,
+            source_url=normalized_url,
+            status=CircularStatus.INGESTING,
+            team_id=team_id,
+            uploaded_by_id=user_id,
+        )
+        db.add(circular)
+        await db.flush()
+    else:
+        assert payload.file_id is not None
+        s3_object_key = await _activate_uploaded_file(
+            db, file_id=payload.file_id, team_id=team_id
+        )
+        circular = RegulatoryCircular(
+            **base_fields,
+            title=user_title,
+            file_id=payload.file_id,
             team_id=team_id,
             uploaded_by_id=user_id,
         )
@@ -243,29 +254,38 @@ async def create_circular(
         except IntegrityError as exc:
             raise ConflictError(
                 "Could not create regulatory circular with the provided references.",
-                context={"file_id": str(source.file_id)},
+                context={"file_id": str(payload.file_id)},
             ) from exc
 
-        for repo_id in deduped_repo_ids:
-            db.add(
-                CircularRepository(
-                    team_id=team_id,
-                    circular_id=circular.id,
-                    repository_id=repo_id,
-                )
+    for repo_id in deduped_repo_ids:
+        db.add(
+            CircularRepository(
+                team_id=team_id,
+                circular_id=circular.id,
+                repository_id=repo_id,
             )
-        if deduped_repo_ids:
-            await db.flush()
+        )
+    if deduped_repo_ids:
+        await db.flush()
 
+    if payload.source_url is not None:
+        assert circular.source_url is not None
+        await _start_url_ingestion_workflow(
+            db,
+            circular=circular,
+            user_id=user_id,
+            source_url=circular.source_url,
+            preserve_title=bool(user_title),
+            repository_ids=deduped_repo_ids,
+        )
+    else:
+        assert s3_object_key is not None
         await sandbox_service.start_circular_sandbox(
             db,
             circular=circular,
-            s3_object_key=source.s3_object_key,
+            s3_object_key=s3_object_key,
             target_repositories=target_repos,
         )
-    except Exception:
-        await _cleanup_orphaned_circular_upload(source.uploaded_object_key)
-        raise
 
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)
     assert loaded is not None
@@ -323,7 +343,7 @@ async def retry_circular(
     circular_id: UUID,
     team_id: str,
 ) -> RegulatoryCircular:
-    """Restarts Temporal sandbox processing for a failed regulatory circular."""
+    """Restarts Temporal URL ingestion or sandbox processing for a failed regulatory circular."""
     circular = await _load_circular_with_repositories(db, circular_id, team_id)
     if circular is None:
         raise CircularNotFound(str(circular_id))
@@ -334,10 +354,6 @@ async def retry_circular(
             context={"circular_id": str(circular_id), "status": str(circular.status)},
         )
 
-    if circular.file is None:
-        raise FileNotFound(str(circular.file_id))
-
-    s3_object_key = f"{StorageScope.CIRCULAR.value}/{circular.file.object_key}"
     target_repo_ids = [link.repository_id for link in circular.repositories]
     now = datetime.now(UTC)
     for link in circular.repositories:
@@ -349,12 +365,28 @@ async def retry_circular(
             link.updated_at = now
             db.add(link)
 
-    await sandbox_service.start_circular_sandbox(
-        db,
-        circular=circular,
-        s3_object_key=s3_object_key,
-        repository_ids=target_repo_ids,
-    )
+    if circular.file is not None:
+        s3_object_key = f"{StorageScope.CIRCULAR.value}/{circular.file.object_key}"
+        await sandbox_service.start_circular_sandbox(
+            db,
+            circular=circular,
+            s3_object_key=s3_object_key,
+            repository_ids=target_repo_ids,
+        )
+    elif circular.source_url is not None:
+        fallback_title = url_ingestion_service.infer_fallback_title_from_url(
+            circular.source_url
+        )
+        await _start_url_ingestion_workflow(
+            db,
+            circular=circular,
+            user_id=circular.uploaded_by_id,
+            source_url=circular.source_url,
+            preserve_title=circular.title != fallback_title,
+            repository_ids=target_repo_ids,
+        )
+    else:
+        raise FileNotFound(str(circular.file_id))
 
     db.expire(circular, ["repositories"])
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)
@@ -381,9 +413,12 @@ async def delete_circular(
 
     if circular.temporal_workflow_id and circular.status in _ACTIVE_CIRCULAR_STATUSES:
         try:
-            await temporal_provider.signal_terminate_sandbox(
-                circular.temporal_workflow_id
-            )
+            if circular.status == CircularStatus.INGESTING:
+                await temporal_provider.cancel_workflow(circular.temporal_workflow_id)
+            else:
+                await temporal_provider.signal_terminate_sandbox(
+                    circular.temporal_workflow_id
+                )
         except Exception as exc:
             if isinstance(exc, RPCError) and exc.status == RPCStatusCode.NOT_FOUND:
                 logger.info(
@@ -411,4 +446,5 @@ async def delete_circular(
     await db.delete(circular)
     await db.flush()
 
-    await storage_service.delete_file(db, file_id=file_id, team_id=team_id)
+    if file_id is not None:
+        await storage_service.delete_file(db, file_id=file_id, team_id=team_id)

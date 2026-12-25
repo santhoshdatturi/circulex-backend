@@ -76,6 +76,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": [
                         "uploaded",
+                        "ingesting",
                         "queued",
                         "processing",
                         "awaiting_review",

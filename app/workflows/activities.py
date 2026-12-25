@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID
@@ -7,23 +8,34 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
+from app.core.errors import ValidationFailed
 from app.core.pricing import ensure_pricing_fresh, get_ebs_hourly_rate
 from app.infrastructure.database import async_session_factory
 from app.infrastructure.providers import ec2 as ec2_provider
+from app.infrastructure.storage import operations as storage_ops
+from app.infrastructure.storage.enums import StorageScope
 from app.models.circular import (
     CircularRepository,
     CircularRepositoryStatus,
     CircularStatus,
     RegulatoryCircular,
 )
+from app.models.file import StoredFile
 from app.models.sandbox import SandboxInstance, SandboxStatus
-from app.services import usage_service
+from app.services import (
+    sandbox_service,
+    storage_service,
+    url_ingestion_service,
+    usage_service,
+)
 from app.workflows.contracts import (
     ProvisionSandboxInput,
     ProvisionSandboxResult,
     RecordCircularPullRequestsInput,
     UpdateCircularStatusInput,
+    UrlIngestionWorkflowInput,
 )
 
 
@@ -250,6 +262,91 @@ async def terminate_sandbox_ec2(instance_id: str, circular_id: str) -> None:
     await _update_target_sandbox(
         circular_id, ec2_instance_id=instance_id, mutate=_mark_terminated
     )
+
+
+@activity.defn(name="ingest_circular_url_and_start_sandbox")
+async def ingest_circular_url_and_start_sandbox(
+    payload: UrlIngestionWorkflowInput,
+) -> None:
+    """Downloads a circular URL into S3, attaches StoredFile, and starts the sandbox workflow."""
+    circular_uuid = UUID(payload.circular_id)
+    uploaded_object_key: str | None = None
+
+    async with async_session_factory() as session:
+        circular = (
+            await session.execute(
+                select(RegulatoryCircular).where(
+                    col(RegulatoryCircular.id) == circular_uuid,
+                    col(RegulatoryCircular.team_id) == payload.team_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if circular is None:
+            return
+
+        if circular.file_id is not None:
+            existing_file = (
+                await session.execute(
+                    select(StoredFile).where(
+                        col(StoredFile.id) == circular.file_id,
+                        col(StoredFile.team_id) == payload.team_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_file is None:
+                raise ApplicationError(
+                    "Linked circular file was not found.",
+                    non_retryable=True,
+                )
+            s3_object_key = f"{StorageScope.CIRCULAR.value}/{existing_file.object_key}"
+        else:
+            try:
+                fetched = await url_ingestion_service.fetch_circular_from_url(
+                    payload.source_url
+                )
+            except ValidationFailed as exc:
+                raise ApplicationError(
+                    exc.safe_message,
+                    type="ValidationFailed",
+                    non_retryable=True,
+                ) from exc
+
+            stored_file = await storage_service.create_uploaded_file_from_bytes(
+                session,
+                team_id=payload.team_id,
+                user_id=payload.user_id,
+                filename=fetched.filename,
+                mime_type=fetched.mime_type,
+                data=fetched.data,
+                scope=StorageScope.CIRCULAR,
+                is_active=True,
+            )
+            uploaded_object_key = stored_file.object_key
+            s3_object_key = f"{StorageScope.CIRCULAR.value}/{stored_file.object_key}"
+            circular.file_id = stored_file.id
+            if not payload.preserve_title:
+                circular.title = fetched.inferred_title
+            circular.updated_at = datetime.now(UTC)
+            session.add(circular)
+            await session.flush()
+
+        try:
+            await sandbox_service.start_circular_sandbox(
+                session,
+                circular=circular,
+                s3_object_key=s3_object_key,
+                repository_ids=[UUID(repo_id) for repo_id in payload.repository_ids],
+            )
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            if uploaded_object_key is not None:
+                with contextlib.suppress(Exception):
+                    await storage_ops.delete(
+                        scope=StorageScope.CIRCULAR,
+                        object_key=uploaded_object_key,
+                    )
+            raise
 
 
 @activity.defn(name="update_circular_status")

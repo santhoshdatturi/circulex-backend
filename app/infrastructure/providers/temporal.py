@@ -3,6 +3,7 @@ from datetime import timedelta
 from typing import Any, Optional
 
 from temporalio.client import Client
+from temporalio.common import WorkflowIDReusePolicy
 from temporalio.contrib.opentelemetry import TracingInterceptor
 
 from app.core.config import settings
@@ -11,7 +12,9 @@ from app.workflows.contracts import (
     CircularWorkflowInput,
     PrClosedSignal,
     PrReviewFeedbackSignal,
+    UrlIngestionWorkflowInput,
 )
+from app.workflows.url_ingestion_workflow import CircularUrlIngestionWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,28 @@ async def start_circular_workflow(payload: CircularWorkflowInput) -> str:
         execution_timeout=timedelta(days=payload.pr_review_timeout_days + 2),
     )
     return workflow_id
+
+
+async def start_url_ingestion_workflow(payload: UrlIngestionWorkflowInput) -> str:
+    """Starts CircularUrlIngestionWorkflow on the control-plane queue and returns its ID."""
+    client = await get_temporal_client()
+    workflow_id = f"circular-ingest-{payload.circular_id}"
+    await client.start_workflow(
+        CircularUrlIngestionWorkflow.run,
+        payload,
+        id=workflow_id,
+        task_queue=settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
+        execution_timeout=timedelta(minutes=15),
+        id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+    )
+    return workflow_id
+
+
+async def cancel_workflow(workflow_id: str) -> None:
+    """Cancels an in-flight Temporal workflow execution."""
+    client = await get_temporal_client()
+    handle = client.get_workflow_handle(workflow_id)
+    await handle.cancel()
 
 
 async def _signal_workflow(workflow_id: str, signal: Any, *args: Any) -> None:

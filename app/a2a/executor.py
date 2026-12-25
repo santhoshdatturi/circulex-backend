@@ -476,10 +476,13 @@ class CirculexAgentExecutor(AgentExecutor):
             payload=create_payload,
         )
         data = CircularRead.model_validate(circular).model_dump(mode="json")
-        return (
-            {"circular": data},
-            f"Queued circular '{circular.title}' ({circular.id}) for compliance processing.",
+        summary = (
+            f"Accepted circular '{circular.title}' ({circular.id}); "
+            "fetching source URL and queuing compliance processing."
+            if circular.status == CircularStatus.INGESTING
+            else f"Queued circular '{circular.title}' ({circular.id}) for compliance processing."
         )
+        return {"circular": data}, summary
 
     async def _handle_retry_circular(
         self,

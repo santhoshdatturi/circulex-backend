@@ -1,3 +1,4 @@
+import asyncio
 import codecs
 import logging
 import re
@@ -69,7 +70,8 @@ def _build_user_agent() -> str:
     return "Mozilla/5.0 (compatible; CirculexBot/1.0)"
 
 
-def _normalize_public_url(raw_url: str) -> str:
+def validate_public_circular_url(raw_url: str) -> str:
+    """Validates and normalizes a public circular HTTPS URL against SSRF targets."""
     cleaned = raw_url.strip()
     if not cleaned:
         raise ValidationFailed("A public circular URL is required.")
@@ -85,6 +87,11 @@ def _normalize_public_url(raw_url: str) -> str:
             "Invalid or disallowed public URL. Provide an external HTTPS URL.",
             context={"url": raw_url, "reason": str(exc)},
         ) from exc
+
+
+def infer_fallback_title_from_url(raw_url: str) -> str:
+    """Derives a temporary human-readable circular title from a URL before download."""
+    return _humanize_title(_derive_base_name(raw_url, None))
 
 
 def _extract_filename_from_disposition(header_value: str | None) -> str | None:
@@ -212,7 +219,7 @@ def _extract_markdown_from_html(
 
 
 async def _download_with_safe_redirects(initial_url: str) -> _DownloadedPayload:
-    current_url = _normalize_public_url(initial_url)
+    current_url = await asyncio.to_thread(validate_public_circular_url, initial_url)
     headers = {"User-Agent": _build_user_agent(), "Accept": _ACCEPT_HEADER}
 
     try:
@@ -233,8 +240,9 @@ async def _download_with_safe_redirects(initial_url: str) -> _DownloadedPayload:
                                     "status": resp.status_code,
                                 },
                             )
-                        current_url = _normalize_public_url(
-                            urljoin(current_url, location)
+                        current_url = await asyncio.to_thread(
+                            validate_public_circular_url,
+                            urljoin(current_url, location),
                         )
                         continue
 
@@ -404,4 +412,4 @@ def _convert_response_to_document(
 async def fetch_circular_from_url(raw_url: str) -> FetchedCircularDocument:
     """Downloads and normalizes a regulatory circular from a public HTTPS URL."""
     downloaded = await _download_with_safe_redirects(raw_url)
-    return _convert_response_to_document(downloaded)
+    return await asyncio.to_thread(_convert_response_to_document, downloaded)

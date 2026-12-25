@@ -168,6 +168,7 @@ def mock_github(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
 def mock_temporal(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     fake_handle = MagicMock()
     fake_handle.signal = AsyncMock(return_value=None)
+    fake_handle.cancel = AsyncMock(return_value=None)
 
     fake_client = MagicMock()
     fake_client.start_workflow = AsyncMock(return_value=None)

@@ -125,6 +125,16 @@ class UpdateCircularStatusInput:
 
 
 @dataclass
+class UrlIngestionWorkflowInput:
+    circular_id: str
+    team_id: str
+    user_id: str
+    source_url: str
+    preserve_title: bool = False
+    repository_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RecordCircularPullRequestsInput:
     circular_id: str
     pull_requests: list[PullRequestResult] = field(default_factory=list)

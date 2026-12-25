@@ -9,6 +9,7 @@ from app.core.telemetry import setup_telemetry, shutdown_telemetry
 from app.infrastructure.database import async_session_factory, engine
 from app.infrastructure.providers.temporal import get_temporal_client
 from app.workflows.activities import (
+    ingest_circular_url_and_start_sandbox,
     provision_sandbox_ec2,
     record_circular_pull_requests,
     start_sandbox_ec2,
@@ -18,6 +19,7 @@ from app.workflows.activities import (
     wait_for_ec2_running,
 )
 from app.workflows.circular_workflow import CircularImplementationWorkflow
+from app.workflows.url_ingestion_workflow import CircularUrlIngestionWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +35,9 @@ async def run_worker() -> None:
     worker = Worker(
         client,
         task_queue=settings.TEMPORAL_CONTROL_PLANE_TASK_QUEUE,
-        workflows=[CircularImplementationWorkflow],
+        workflows=[CircularImplementationWorkflow, CircularUrlIngestionWorkflow],
         activities=[
+            ingest_circular_url_and_start_sandbox,
             provision_sandbox_ec2,
             wait_for_ec2_running,
             stop_sandbox_ec2,
