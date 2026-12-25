@@ -60,11 +60,11 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="request-upload-url",
             name="Request Circular File Upload URL",
             description=(
-                "Generates a pre-signed S3 PUT URL and registers a StoredFile record "
-                "(returning file_id, object_key, and upload_url) so an agent can upload "
-                "a regulatory circular file directly to S3 before calling submit-circular."
+                "Generates a temporary upload URL and registers a file record "
+                "(returning file_id and upload_url) so an agent can upload a "
+                "regulatory circular document before calling submit-circular."
             ),
-            tags=["files", "upload", "s3", "circulars"],
+            tags=["files", "upload", "circulars"],
             examples=[
                 (
                     '{"skill": "request-upload-url", "filename": "rbi-kyc-update.pdf", '
@@ -79,19 +79,33 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="submit-circular",
             name="Launch Regulatory Compliance Pipeline",
             description=(
-                "Registers an uploaded regulatory circular (obtain file_id from "
-                "request-upload-url or list-connected-resources, and repository_ids from "
-                "list-connected-resources), provisions an ephemeral AWS EC2 sandbox, and "
-                "starts the Temporal multi-agent pipeline to interpret clauses, map bank "
-                "MCP policies, author code/rule edits, run backtests/tests, and open GitHub PRs."
+                "Submits a regulatory circular for automated compliance analysis from "
+                "either an uploaded file_id (obtained via request-upload-url or "
+                "list-connected-resources) OR a public HTTPS source_url (PDF, HTML "
+                "notification page, or text/Markdown). Interprets regulatory clauses, "
+                "maps obligations against connected bank policies, prepares code and "
+                "parameter updates with verification checks, and opens pull requests on "
+                "selected target repositories."
             ),
-            tags=["circulars", "sandbox", "temporal", "automation", "pull-requests"],
+            tags=[
+                "circulars",
+                "url",
+                "compliance",
+                "automation",
+                "pull-requests",
+            ],
             examples=[
+                (
+                    '{"skill": "submit-circular", "source_url": '
+                    '"https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0", '
+                    '"regulator": "RBI"}'
+                ),
                 (
                     '{"skill": "submit-circular", "file_id": "<uuid>", '
                     '"title": "RBI KYC Update", "regulator": "RBI", '
                     '"repository_ids": ["<repo-uuid>"]}'
                 ),
+                "Analyze this circular URL: https://rbidocs.rbi.org.in/rdocs/notification/PDFs/NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF",
             ],
             input_modes=["application/json", "text/plain"],
             output_modes=["application/json", "text/plain"],
@@ -101,10 +115,9 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="retry-circular",
             name="Retry Failed Compliance Pipeline",
             description=(
-                "Restarts ephemeral EC2 sandbox processing and Temporal execution for a "
-                "failed regulatory circular."
+                "Restarts automated compliance processing for a failed regulatory circular."
             ),
-            tags=["circulars", "retry", "sandbox", "temporal"],
+            tags=["circulars", "retry", "automation"],
             examples=[
                 '{"skill": "retry-circular", "circular_id": "<uuid>"}',
                 "Retry circular <uuid>",
@@ -117,7 +130,7 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="get-compliance-report",
             name="Retrieve Compliance Report & Proposals",
             description=(
-                "Fetches the generated compliance report from S3 for a circular, including "
+                "Fetches the generated compliance report for a circular, including "
                 "clause references, bank obligation mappings, code/parameter changes, impact "
                 "analysis, and Maker-Checker parameter proposals."
             ),
@@ -175,10 +188,10 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="get-circular-usage",
             name="Inspect Circular Usage & Billing",
             description=(
-                "Retrieves the EC2 compute, EBS storage, and AI model token billing "
-                "breakdown for a regulatory circular."
+                "Retrieves the compute, storage, and AI model token billing breakdown "
+                "for a regulatory circular."
             ),
-            tags=["usage", "billing", "ec2", "ai-tokens", "circulars"],
+            tags=["usage", "billing", "compute", "ai-tokens", "circulars"],
             examples=[
                 '{"skill": "get-circular-usage", "circular_id": "<uuid>"}',
                 "Get usage and billing breakdown for circular <uuid>",
@@ -191,8 +204,8 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="get-team-usage-summary",
             name="Get Team Usage Summary",
             description=(
-                "Retrieves the team-wide unsettled and settled EC2 compute, EBS storage, "
-                "and AI usage billing summary, including retained deleted circulars."
+                "Retrieves the team-wide unsettled and settled compute, storage, and "
+                "AI usage billing summary, including retained deleted circulars."
             ),
             tags=["usage", "billing", "summary", "team"],
             examples=[
@@ -226,10 +239,10 @@ def build_circulex_skills() -> list[AgentSkill]:
             id="get-file-download-url",
             name="Get File Download URL",
             description=(
-                "Generates a pre-signed S3 GET URL for downloading a stored circular or "
+                "Generates a temporary download URL for retrieving a stored circular or "
                 "report file belonging to the team."
             ),
-            tags=["files", "s3", "download"],
+            tags=["files", "download"],
             examples=[
                 '{"skill": "get-file-download-url", "file_id": "<uuid>"}',
                 "Get download URL for file <uuid>",
@@ -293,9 +306,12 @@ def build_circulex_agent_card(base_url: str = settings.BACKEND_API_URL) -> Agent
         name=AGENT_NAME,
         description=(
             "Single entry-point A2A agent for the Circulex regulatory compliance platform. "
-            "Exposes regulatory circular intake, Temporal + ephemeral AWS EC2 multi-agent "
-            "implementation orchestration, compliance reports, Maker-Checker parameter "
-            "governance, and GitHub/MCP workspace inspection."
+            "Ingests regulatory circulars (from uploaded files or public URLs), extracts "
+            "obligations and maps them against connected bank policies, implements the "
+            "required compliance updates across repository code, business rules, "
+            "parameters, and verification tests, opens review-ready pull requests, and "
+            "exposes structured compliance reports, Maker-Checker parameter governance, "
+            "and workspace/usage inspection."
         ),
         version="0.1.0",
         provider=AgentProvider(
@@ -316,7 +332,7 @@ def build_circulex_agent_card(base_url: str = settings.BACKEND_API_URL) -> Agent
             ),
         ],
         capabilities=AgentCapabilities(
-            streaming=False,
+            streaming=True,
             push_notifications=False,
             extended_agent_card=False,
         ),

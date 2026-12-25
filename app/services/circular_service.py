@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -20,6 +21,7 @@ from app.core.errors import (
     ValidationFailed,
 )
 from app.infrastructure.providers import temporal as temporal_provider
+from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
 from app.models.circular import (
     CircularCreate,
@@ -31,7 +33,12 @@ from app.models.circular import (
 )
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
-from app.services import sandbox_service, storage_service, usage_service
+from app.services import (
+    sandbox_service,
+    storage_service,
+    url_ingestion_service,
+    usage_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,14 +132,56 @@ async def get_circular(
     return circular
 
 
-async def create_circular(
+@dataclass(frozen=True, slots=True)
+class _ResolvedCircularSource:
+    file_id: UUID
+    title: str
+    s3_object_key: str
+    uploaded_object_key: str | None = None
+
+
+async def _cleanup_orphaned_circular_upload(object_key: str | None) -> None:
+    if object_key is None:
+        return
+    try:
+        await storage_ops.delete(scope=StorageScope.CIRCULAR, object_key=object_key)
+    except Exception:
+        logger.warning(
+            "Failed to clean up uploaded circular object_key=%s after create failure",
+            object_key,
+        )
+
+
+async def _resolve_circular_source(
     db: AsyncSession,
     *,
     team_id: str,
     user_id: str,
     payload: CircularCreate,
-) -> RegulatoryCircular:
-    """Confirms an uploaded circular file in S3 and creates a RegulatoryCircular."""
+) -> _ResolvedCircularSource:
+    resolved_title = (payload.title or "").strip()
+    if payload.source_url is not None:
+        fetched = await url_ingestion_service.fetch_circular_from_url(
+            payload.source_url
+        )
+        stored_file = await storage_service.create_uploaded_file_from_bytes(
+            db,
+            team_id=team_id,
+            user_id=user_id,
+            filename=fetched.filename,
+            mime_type=fetched.mime_type,
+            data=fetched.data,
+            scope=StorageScope.CIRCULAR,
+            is_active=True,
+        )
+        return _ResolvedCircularSource(
+            file_id=stored_file.id,
+            title=resolved_title or fetched.inferred_title,
+            s3_object_key=f"{StorageScope.CIRCULAR.value}/{stored_file.object_key}",
+            uploaded_object_key=stored_file.object_key,
+        )
+
+    assert payload.file_id is not None
     activate_stmt = (
         sa_update(StoredFile)
         .where(
@@ -141,17 +190,30 @@ async def create_circular(
             col(StoredFile.is_active).is_(False),
         )
         .values(is_active=True)
-        .returning(col(StoredFile.id), col(StoredFile.object_key))
+        .returning(col(StoredFile.object_key))
     )
-    activated_row = (await db.execute(activate_stmt)).first()
-    if activated_row is None:
+    object_key = (await db.execute(activate_stmt)).scalar_one_or_none()
+    if object_key is None:
         raise ValidationFailed(
             "Uploaded file not found for this team or already linked.",
             code=ErrorCode.INVALID_FILE_STATE,
             context={"file_id": str(payload.file_id)},
         )
-    s3_object_key = f"{StorageScope.CIRCULAR.value}/{activated_row[1]}"
+    return _ResolvedCircularSource(
+        file_id=payload.file_id,
+        title=resolved_title,
+        s3_object_key=f"{StorageScope.CIRCULAR.value}/{object_key}",
+    )
 
+
+async def create_circular(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    user_id: str,
+    payload: CircularCreate,
+) -> RegulatoryCircular:
+    """Confirms an uploaded S3 file (or ingests a public URL) and creates a RegulatoryCircular."""
     deduped_repo_ids = list(dict.fromkeys(payload.repository_ids))
     target_repos = await sandbox_service.load_target_repositories(
         db, team_id=team_id, repository_ids=deduped_repo_ids
@@ -161,37 +223,49 @@ async def create_circular(
     if missing:
         raise RepositoryNotFound(str(missing[0]))
 
-    circular = RegulatoryCircular(
-        **payload.model_dump(exclude={"repository_ids"}),
-        team_id=team_id,
-        uploaded_by_id=user_id,
+    source = await _resolve_circular_source(
+        db, team_id=team_id, user_id=user_id, payload=payload
     )
-    db.add(circular)
+
     try:
-        await db.flush()
-    except IntegrityError as exc:
-        raise ConflictError(
-            "Could not create regulatory circular with the provided references.",
-            context={"file_id": str(payload.file_id)},
-        ) from exc
-
-    for repo_id in deduped_repo_ids:
-        db.add(
-            CircularRepository(
-                team_id=team_id,
-                circular_id=circular.id,
-                repository_id=repo_id,
-            )
+        circular = RegulatoryCircular(
+            **payload.model_dump(
+                exclude={"repository_ids", "file_id", "source_url", "title"}
+            ),
+            title=source.title,
+            file_id=source.file_id,
+            team_id=team_id,
+            uploaded_by_id=user_id,
         )
-    if deduped_repo_ids:
-        await db.flush()
+        db.add(circular)
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            raise ConflictError(
+                "Could not create regulatory circular with the provided references.",
+                context={"file_id": str(source.file_id)},
+            ) from exc
 
-    await sandbox_service.start_circular_sandbox(
-        db,
-        circular=circular,
-        s3_object_key=s3_object_key,
-        target_repositories=target_repos,
-    )
+        for repo_id in deduped_repo_ids:
+            db.add(
+                CircularRepository(
+                    team_id=team_id,
+                    circular_id=circular.id,
+                    repository_id=repo_id,
+                )
+            )
+        if deduped_repo_ids:
+            await db.flush()
+
+        await sandbox_service.start_circular_sandbox(
+            db,
+            circular=circular,
+            s3_object_key=source.s3_object_key,
+            target_repositories=target_repos,
+        )
+    except Exception:
+        await _cleanup_orphaned_circular_upload(source.uploaded_object_key)
+        raise
 
     loaded = await _load_circular_with_repositories(db, circular.id, team_id)
     assert loaded is not None

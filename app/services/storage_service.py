@@ -1,3 +1,4 @@
+import contextlib
 import re
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -33,16 +34,9 @@ def _sanitize_filename(filename: str) -> str:
     return sanitized or "document"
 
 
-async def create_upload_url(
-    db: AsyncSession,
-    *,
-    team_id: str,
-    user_id: str,
-    filename: str,
-    mime_type: str,
-    scope: StorageScope = StorageScope.CIRCULAR,
-) -> tuple[StoredFile, str]:
-    """Generates a signed S3 PUT URL and creates an inactive StoredFile record."""
+def _prepare_upload_target(
+    *, team_id: str, filename: str, mime_type: str
+) -> tuple[UUID, str, str]:
     if not filename.strip():
         raise ValidationFailed(
             "Filename is required.",
@@ -51,27 +45,35 @@ async def create_upload_url(
     file_id = uuid4()
     safe_name = _sanitize_filename(filename)
     object_key = f"{team_id}/{file_id.hex}_{safe_name}"
+    resolved_mime = mime_type or "application/octet-stream"
+    return file_id, object_key, resolved_mime
 
+
+async def _persist_stored_file(
+    db: AsyncSession,
+    *,
+    file_id: UUID,
+    team_id: str,
+    user_id: str,
+    filename: str,
+    content_type: str,
+    scope: StorageScope,
+    object_key: str,
+    is_active: bool = False,
+    size_bytes: int | None = None,
+) -> StoredFile:
     def _build_file() -> StoredFile:
         return StoredFile(
             id=file_id,
             team_id=team_id,
             uploaded_by_id=user_id,
             filename=filename,
-            content_type=mime_type or "application/octet-stream",
+            content_type=content_type,
             storage_scope=scope,
             object_key=object_key,
-            is_active=False,
+            is_active=is_active,
+            size_bytes=size_bytes,
         )
-
-    try:
-        upload_url = await storage_ops.generate_upload_url(
-            object_key=object_key,
-            scope=scope,
-            mime_type=mime_type or "application/octet-stream",
-        )
-    except Exception as exc:
-        raise _storage_unavailable() from exc
 
     stored_file = _build_file()
     try:
@@ -87,7 +89,88 @@ async def create_upload_url(
         await db.flush()
 
     await db.refresh(stored_file)
+    return stored_file
+
+
+async def create_upload_url(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    user_id: str,
+    filename: str,
+    mime_type: str,
+    scope: StorageScope = StorageScope.CIRCULAR,
+) -> tuple[StoredFile, str]:
+    """Generates a signed S3 PUT URL and creates an inactive StoredFile record."""
+    file_id, object_key, resolved_mime = _prepare_upload_target(
+        team_id=team_id, filename=filename, mime_type=mime_type
+    )
+
+    try:
+        upload_url = await storage_ops.generate_upload_url(
+            object_key=object_key,
+            scope=scope,
+            mime_type=resolved_mime,
+        )
+    except Exception as exc:
+        raise _storage_unavailable() from exc
+
+    stored_file = await _persist_stored_file(
+        db,
+        file_id=file_id,
+        team_id=team_id,
+        user_id=user_id,
+        filename=filename[:255],
+        content_type=resolved_mime,
+        scope=scope,
+        object_key=object_key,
+    )
     return stored_file, upload_url
+
+
+async def create_uploaded_file_from_bytes(
+    db: AsyncSession,
+    *,
+    team_id: str,
+    user_id: str,
+    filename: str,
+    mime_type: str,
+    data: bytes,
+    scope: StorageScope = StorageScope.CIRCULAR,
+    is_active: bool = False,
+) -> StoredFile:
+    """Uploads fetched bytes to S3 and persists a StoredFile record."""
+    file_id, object_key, resolved_mime = _prepare_upload_target(
+        team_id=team_id, filename=filename, mime_type=mime_type
+    )
+
+    try:
+        await storage_ops.upload(
+            data,
+            object_key=object_key,
+            scope=scope,
+            mime_type=resolved_mime,
+        )
+    except Exception as exc:
+        raise _storage_unavailable() from exc
+
+    try:
+        return await _persist_stored_file(
+            db,
+            file_id=file_id,
+            team_id=team_id,
+            user_id=user_id,
+            filename=filename[:255],
+            content_type=resolved_mime,
+            scope=scope,
+            object_key=object_key,
+            is_active=is_active,
+            size_bytes=len(data),
+        )
+    except Exception:
+        with contextlib.suppress(Exception):
+            await storage_ops.delete(scope=scope, object_key=object_key)
+        raise
 
 
 async def generate_download_url(

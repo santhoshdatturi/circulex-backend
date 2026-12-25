@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,8 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.pool import StaticPool
+
+os.environ.setdefault("OTEL_ENABLED", "false")
 
 import app.models  # noqa: F401
 from app.core.pricing import clear_pricing_catalog, load_pricing_catalog
@@ -93,15 +96,18 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
 
 @pytest.fixture
 def mock_s3(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
+    upload_mock = AsyncMock(return_value="https://s3.example.com/circulars/uploaded")
     upload_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-put")
     download_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-get")
     delete_mock = AsyncMock(return_value=None)
 
+    monkeypatch.setattr(storage_ops, "upload", upload_mock)
     monkeypatch.setattr(storage_ops, "generate_upload_url", upload_url_mock)
     monkeypatch.setattr(storage_ops, "generate_download_url", download_url_mock)
     monkeypatch.setattr(storage_ops, "delete", delete_mock)
 
     return {
+        "upload": upload_mock,
         "generate_upload_url": upload_url_mock,
         "generate_download_url": download_url_mock,
         "delete": delete_mock,

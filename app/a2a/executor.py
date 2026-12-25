@@ -127,7 +127,8 @@ async def _resolve_skill_and_params(
             params=clean_payload,
         )
 
-    route_result = await route_natural_language_request(raw_text)
+    routing_text = raw_text or (json.dumps(clean_payload) if clean_payload else "")
+    route_result = await route_natural_language_request(routing_text)
     if isinstance(route_result, SkillMatch):
         return SkillMatch(
             skill_id=route_result.skill_id,
@@ -460,8 +461,13 @@ class CirculexAgentExecutor(AgentExecutor):
         caller: AuthenticatedCaller,
         params: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
+        normalized_params = (
+            {**params, "source_url": params["url"]}
+            if "url" in params and "source_url" not in params
+            else params
+        )
         create_payload = _validate_model(
-            CircularCreate, params, label="circular submission"
+            CircularCreate, normalized_params, label="circular submission"
         )
         circular = await circular_service.create_circular(
             db,
@@ -472,7 +478,7 @@ class CirculexAgentExecutor(AgentExecutor):
         data = CircularRead.model_validate(circular).model_dump(mode="json")
         return (
             {"circular": data},
-            f"Queued circular '{circular.title}' ({circular.id}) for sandbox processing.",
+            f"Queued circular '{circular.title}' ({circular.id}) for compliance processing.",
         )
 
     async def _handle_retry_circular(
@@ -490,7 +496,7 @@ class CirculexAgentExecutor(AgentExecutor):
         data = CircularRead.model_validate(circular).model_dump(mode="json")
         return (
             {"circular": data},
-            f"Restarted sandbox processing for circular '{circular.title}' ({circular.id}).",
+            f"Restarted compliance processing for circular '{circular.title}' ({circular.id}).",
         )
 
     async def _handle_compliance_report(
@@ -727,7 +733,7 @@ class CirculexAgentExecutor(AgentExecutor):
         )
         return (
             {"file_id": str(file_id), "download_url": download_url},
-            f"Generated pre-signed download URL for file {file_id}.",
+            f"Generated download URL for file {file_id}.",
         )
 
     async def _handle_test_mcp_server(

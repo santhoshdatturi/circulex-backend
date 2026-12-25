@@ -72,6 +72,7 @@ async def test_agent_card_discovery_and_single_agent_skills(
 
     card_json = resp.json()
     assert card_json["name"] == "Circulex Compliance Orchestrator"
+    assert card_json["capabilities"]["streaming"] is True
     skill_ids = {skill["id"] for skill in card_json["skills"]}
     assert skill_ids == {
         "capabilities",
@@ -107,6 +108,7 @@ async def test_agent_card_discovery_and_single_agent_skills(
     resolver = A2ACardResolver(client, base_url="http://test")
     resolved_card = await resolver.get_agent_card()
     assert resolved_card.name == "Circulex Compliance Orchestrator"
+    assert resolved_card.capabilities.streaming is True
     assert len(resolved_card.skills) == 14
 
     # Legacy v0.3 /.well-known/agent.json alias is also discoverable
@@ -153,6 +155,141 @@ async def test_a2a_capabilities_public_v1_and_v03_compat(
     assert v03_resp.status_code == 200
     v03_body = v03_resp.json()
     assert v03_body["result"]["status"]["state"] == "completed"
+
+
+def _parse_sse_json_events(raw_body: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in raw_body.splitlines():
+        if line.startswith("data:"):
+            payload = line.removeprefix("data:").strip()
+            if payload:
+                events.append(json.loads(payload))
+    return events
+
+
+async def test_a2a_streaming_jsonrpc_and_rest(
+    client: AsyncClient,
+) -> None:
+    # 1. A2A v1.0 JSON-RPC SendStreamingMessage -> SSE stream
+    async with client.stream(
+        "POST",
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            method="SendStreamingMessage",
+            parts=[{"data": {"skill": "capabilities"}}],
+        ),
+    ) as resp:
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers["content-type"]
+        raw = (await resp.aread()).decode("utf-8")
+        rpc_events = _parse_sse_json_events(raw)
+
+    assert len(rpc_events) >= 3
+    rpc_results = [evt["result"] for evt in rpc_events]
+    assert any(
+        r.get("statusUpdate", {}).get("status", {}).get("state") == "TASK_STATE_WORKING"
+        for r in rpc_results
+    )
+    assert any(
+        len(
+            r.get("artifactUpdate", {})
+            .get("artifact", {})
+            .get("parts", [{}])[0]
+            .get("data", {})
+            .get("skills", [])
+        )
+        == 14
+        for r in rpc_results
+    )
+    assert any(
+        r.get("statusUpdate", {}).get("status", {}).get("state")
+        == "TASK_STATE_COMPLETED"
+        for r in rpc_results
+    )
+
+    # 2. A2A v0.3 JSON-RPC message/stream compatibility -> SSE stream
+    async with client.stream(
+        "POST",
+        "/a2a",
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-stream-v03",
+            "method": "message/stream",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": '{"skill": "capabilities"}'}],
+                }
+            },
+        },
+    ) as v03_stream_resp:
+        assert v03_stream_resp.status_code == 200
+        assert "text/event-stream" in v03_stream_resp.headers["content-type"]
+        v03_events = _parse_sse_json_events(
+            (await v03_stream_resp.aread()).decode("utf-8")
+        )
+    assert any(
+        evt.get("result", {}).get("status", {}).get("state") == "completed"
+        for evt in v03_events
+    )
+
+    # 3. A2A v1.0 HTTP+JSON REST POST /a2a/message:stream -> SSE stream (authenticated)
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-stream_user|org_team_stream|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    async with client.stream(
+        "POST",
+        "/a2a/message:stream",
+        headers=analyst_headers,
+        json={
+            "message": {
+                "messageId": str(uuid4()),
+                "role": "ROLE_USER",
+                "parts": [{"data": {"skill": "list-circulars"}}],
+            }
+        },
+    ) as rest_resp:
+        assert rest_resp.status_code == 200
+        assert "text/event-stream" in rest_resp.headers["content-type"]
+        rest_events = _parse_sse_json_events((await rest_resp.aread()).decode("utf-8"))
+
+    assert any(
+        evt.get("artifactUpdate", {})
+        .get("artifact", {})
+        .get("parts", [{}])[0]
+        .get("data", {})
+        .get("count")
+        == 0
+        for evt in rest_events
+    )
+    assert any(
+        evt.get("statusUpdate", {}).get("status", {}).get("state")
+        == "TASK_STATE_COMPLETED"
+        for evt in rest_events
+    )
+
+    # 4. Streaming unauthenticated protected skill -> TASK_STATE_AUTH_REQUIRED event
+    async with client.stream(
+        "POST",
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            method="SendStreamingMessage",
+            parts=[{"data": {"skill": "list-circulars"}}],
+        ),
+    ) as unauth_resp:
+        assert unauth_resp.status_code == 200
+        unauth_events = _parse_sse_json_events(
+            (await unauth_resp.aread()).decode("utf-8")
+        )
+    assert any(
+        evt.get("result", {}).get("statusUpdate", {}).get("status", {}).get("state")
+        == "TASK_STATE_AUTH_REQUIRED"
+        for evt in unauth_events
+    )
 
 
 async def test_a2a_llm_router_openai_gemini_and_input_required(
@@ -1029,4 +1166,273 @@ async def test_dashboard_agent_tokens_inherit_role_expiry_and_revoke(
     assert (
         expired_call.json()["result"]["task"]["status"]["state"]
         == "TASK_STATE_AUTH_REQUIRED"
+    )
+
+
+async def test_a2a_and_rest_submit_circular_from_public_url(
+    client: AsyncClient,
+    mock_s3: dict[str, AsyncMock],
+    mock_temporal: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-url_analyst|org_team_url|org:analyst",
+        "A2A-Version": "1.0",
+    }
+
+    monkeypatch.setattr(
+        "app.core.security._resolve_host_ips",
+        lambda host, _port: (
+            ["10.0.0.5"] if host == "internal.corp" else ["93.184.216.34"]
+        ),
+    )
+
+    sample_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF"
+    sample_html = b"""<!DOCTYPE html>
+<html>
+  <head>
+    <title>Reserve Bank of India - KYC Master Direction Update</title>
+    <style>.menu { display: none; }</style>
+    <script>console.log("ignore");</script>
+  </head>
+  <body>
+    <nav>Home | About | Notifications</nav>
+    <main>
+      <h1>Master Direction Amendment</h1>
+      <p>Regulated entities shall update periodic KYC verification timelines.</p>
+      <table>
+        <tr><th>Risk Category</th><th>Interval</th></tr>
+        <tr><td>High Risk</td><td>2 Years</td></tr>
+        <tr><td>Medium Risk</td><td>8 Years</td></tr>
+      </table>
+    </main>
+    <footer>Copyright RBI</footer>
+  </body>
+</html>"""
+
+    legacy_html = b"""<!DOCTYPE html>
+<html>
+  <head><title>RBI Legacy Circular</title></head>
+  <body>
+    <table class="tablebg">
+      <tr>
+        <td>
+          <h2>Payment Aggregator Guidelines</h2>
+          <p>All payment aggregators shall verify merchant KYC records annually.</p>
+          <table>
+            <tr><th>Tier</th><th>Threshold</th></tr>
+            <tr><td><p>Small</p></td><td><p>5 Lakh</p></td></tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+    plain_text = b"RBI/2026-27/12: Regulated entities must report cyber incidents within 6 hours."
+
+    class FakeStreamResponse:
+        def __init__(
+            self,
+            *,
+            status_code: int,
+            headers: dict[str, str],
+            body: bytes,
+        ) -> None:
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers)
+            self._body = body
+
+        async def __aenter__(self) -> "FakeStreamResponse":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            del args
+
+        async def aiter_bytes(self):
+            yield self._body
+
+    class FakeUrlClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        async def __aenter__(self) -> "FakeUrlClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            del args
+
+        def stream(
+            self, method: str, url: str, headers: dict[str, str] | None = None
+        ) -> FakeStreamResponse:
+            del method, headers
+            if "NotificationUser.aspx" in url:
+                return FakeStreamResponse(
+                    status_code=200,
+                    headers={"content-type": "text/html; charset=utf-8"},
+                    body=sample_html,
+                )
+            if "legacy-table" in url:
+                return FakeStreamResponse(
+                    status_code=200,
+                    headers={"content-type": "text/html; charset=utf-8"},
+                    body=legacy_html,
+                )
+            if "plain-notice" in url:
+                return FakeStreamResponse(
+                    status_code=200,
+                    headers={"content-type": "text/plain; charset=utf-8"},
+                    body=plain_text,
+                )
+            if "redirect-to-private" in url:
+                return FakeStreamResponse(
+                    status_code=302,
+                    headers={"location": "https://169.254.169.254/latest/meta-data"},
+                    body=b"",
+                )
+            return FakeStreamResponse(
+                status_code=200,
+                headers={"content-type": "application/pdf"},
+                body=sample_pdf,
+            )
+
+    monkeypatch.setattr(
+        "app.services.url_ingestion_service.httpx.AsyncClient", FakeUrlClient
+    )
+
+    # 1. HTML public URL via A2A submit-circular (auto-extracts title + converts HTML -> Markdown)
+    html_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0"
+    html_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "submit-circular",
+                        "source_url": html_url,
+                        "regulator": "RBI",
+                    }
+                }
+            ]
+        ),
+    )
+    assert html_resp.status_code == 200
+    html_body = html_resp.json()
+    assert html_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    html_circular = _extract_artifact_data(html_body)["circular"]
+    assert (
+        html_circular["title"] == "Reserve Bank of India - KYC Master Direction Update"
+    )
+    assert html_circular["status"] == "queued"
+    assert html_circular["file"]["content_type"] == "text/markdown"
+    assert html_circular["file"]["filename"].endswith(".md")
+    assert html_circular["file"]["is_active"] is True
+
+    assert mock_s3["upload"].await_args is not None
+    uploaded_md_bytes = mock_s3["upload"].await_args.args[0]
+    uploaded_md_text = uploaded_md_bytes.decode("utf-8")
+    assert "# Master Direction Amendment" in uploaded_md_text
+    assert "| High Risk | 2 Years |" in uploaded_md_text
+    assert "console.log" not in uploaded_md_text
+    assert "Copyright RBI" not in uploaded_md_text
+
+    # 2. Bare public PDF URL in A2A plain text (works even without AI gateway configured)
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "")
+    pdf_url = (
+        "https://rbidocs.rbi.org.in/rdocs/notification/PDFs/"
+        "NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF"
+    )
+    bare_url_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json=_rpc_send_message(parts=[{"text": pdf_url}]),
+    )
+    assert bare_url_resp.status_code == 200
+    bare_body = bare_url_resp.json()
+    assert bare_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    pdf_circular = _extract_artifact_data(bare_body)["circular"]
+    assert pdf_circular["file"]["content_type"] == "application/pdf"
+    assert (
+        pdf_circular["file"]["filename"] == "NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF"
+    )
+    assert mock_s3["upload"].await_args is not None
+    assert mock_s3["upload"].await_args.args[0] == sample_pdf
+
+    # 3. Direct PDF URL via REST POST /v1/circulars
+    npci_url = (
+        "https://www.npci.org.in/uploads/"
+        "UPI_OC_No185_B_FY_2025_26_Addendum_to_OC_185_A_Implementation_of_higher_"
+        "per_transaction_limit_for_specific_categories_in_UPI_ba517a0902.pdf"
+    )
+    rest_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": npci_url, "regulator": "NPCI"},
+    )
+    assert rest_resp.status_code == 201
+    rest_circular = rest_resp.json()
+    assert rest_circular["regulator"] == "NPCI"
+    assert rest_circular["file"]["content_type"] == "application/pdf"
+    assert rest_circular["status"] == "queued"
+
+    # 4. Legacy layout-table HTML (Trafilatura fallback preserves inner data table) + plain text without extension
+    legacy_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": "https://rbi.org.in/legacy-table", "regulator": "RBI"},
+    )
+    assert legacy_resp.status_code == 201
+    legacy_circular = legacy_resp.json()
+    assert legacy_circular["title"] == "RBI Legacy Circular"
+    assert legacy_circular["file"]["content_type"] == "text/markdown"
+    assert mock_s3["upload"].await_args is not None
+    legacy_md = mock_s3["upload"].await_args.args[0].decode("utf-8")
+    assert "## Payment Aggregator Guidelines" in legacy_md
+    assert "| Small | 5 Lakh |" in legacy_md
+
+    plain_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": "https://rbi.org.in/plain-notice", "title": "Cyber Notice"},
+    )
+    assert plain_resp.status_code == 201
+    plain_circular = plain_resp.json()
+    assert plain_circular["file"]["content_type"] == "text/plain"
+    assert plain_circular["file"]["filename"].endswith(".txt")
+
+    # 5. SSRF blocking: private IP, non-HTTPS, and redirect to AWS metadata IP
+    for bad_url in (
+        "https://internal.corp/secret.pdf",
+        "http://rbi.org.in/insecure.pdf",
+        "https://rbi.org.in/redirect-to-private",
+    ):
+        ssrf_resp = await client.post(
+            "/a2a",
+            headers=analyst_headers,
+            json=_rpc_send_message(
+                parts=[{"data": {"skill": "submit-circular", "url": bad_url}}]
+            ),
+        )
+        assert ssrf_resp.status_code == 200
+        status_obj = ssrf_resp.json()["result"]["task"]["status"]
+        assert status_obj["state"] == "TASK_STATE_FAILED"
+        error_data = status_obj["message"]["parts"][0]["data"]["error"]
+        assert error_data["code"] == "validation_failed"
+        assert "disallowed public URL" in error_data["message"]
+
+    # 6. Cleanup uploaded S3 object if Temporal fails after upload
+    delete_calls_before = mock_s3["delete"].await_count
+    mock_temporal.side_effect = RuntimeError("Temporal unreachable")
+    fail_resp = await client.post(
+        f"{API}/circulars",
+        headers=analyst_headers,
+        json={"source_url": pdf_url, "title": "Should Roll Back"},
+    )
+    assert fail_resp.status_code == 503
+    assert mock_s3["delete"].await_count == delete_calls_before + 1
+    assert mock_s3["delete"].await_args is not None
+    assert (
+        mock_s3["delete"]
+        .await_args.kwargs["object_key"]
+        .endswith("_NT79258FF36ECA8F4886B3B01F55D166C2B2.PDF")
     )

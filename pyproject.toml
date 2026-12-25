@@ -12,11 +12,13 @@ dependencies = [
     "aioboto3>=15.5.0",
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "beautifulsoup4>=4.15.0",
     "clerk-backend-api>=7.1.1",
     "cryptography>=50.0.2",
     "fastapi[standard]>=0.165.0",
     "greenlet>=3.5.6",
     "httpx>=0.28.1",
+    "markdownify>=1.2.4",
     "mcp>=2.3.0",
     "opentelemetry-api>=1.45.2",
     "opentelemetry-exporter-otlp-proto-http>=1.45.2",
@@ -31,6 +33,7 @@ dependencies = [
     "sqlmodel>=0.0.50",
     "svix>=2.11.1",
     "temporalio>=1.37.0",
+    "trafilatura>=2.4.0",
 ]
 
 [build-system]
@@ -47,7 +50,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
-    "ty>=0.0.110",
+    "ty>=1.5.0",
 ]
 
 [tool.ruff]
@@ -116,7 +119,7 @@ truthiness-test-of-iterable = "error"
 undefined-reveal = "error"
 unknown-rule-in-ignore-comment = "error"
 unresolved-global = "error"
-unused-awaitable = "error"
+unused-coroutine = "error"
 unused-ignore-comment = "error"
 unused-type-ignore-comment = "error"
 useless-overload-body = "error"

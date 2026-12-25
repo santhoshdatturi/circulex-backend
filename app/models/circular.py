@@ -3,7 +3,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, List, Optional
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 from pydantic import Field as PydanticField
 from sqlalchemy import UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
@@ -38,14 +38,7 @@ class CircularRepositoryStatus(StrEnum):
     FAILED = "failed"
 
 
-class CircularBase(SQLModel):
-    title: str = Field(min_length=1, max_length=255)
-    regulator: Optional[str] = Field(default=None, max_length=120)
-    reference_number: Optional[str] = Field(default=None, max_length=120)
-    notes: Optional[str] = Field(default=None, max_length=2000)
-
-
-class RegulatoryCircular(CircularBase, table=True):
+class RegulatoryCircular(SQLModel, table=True):
     __tablename__ = "regulatory_circulars"
 
     id: UUID = Field(default_factory=uuid4, primary_key=True, index=True)
@@ -54,6 +47,10 @@ class RegulatoryCircular(CircularBase, table=True):
     file_id: UUID = Field(
         foreign_key="stored_files.id", unique=True, index=True, nullable=False
     )
+    title: str = Field(min_length=1, max_length=255)
+    regulator: Optional[str] = Field(default=None, max_length=120)
+    reference_number: Optional[str] = Field(default=None, max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=2000)
     status: CircularStatus = Field(
         default=CircularStatus.UPLOADED, index=True, nullable=False
     )
@@ -132,9 +129,30 @@ class CircularRepositoryRead(BaseModel):
     updated_at: datetime
 
 
-class CircularCreate(CircularBase):
-    file_id: UUID
-    repository_ids: List[UUID] = Field(default_factory=list)
+class CircularCreate(BaseModel):
+    title: Optional[str] = PydanticField(default=None, max_length=255)
+    regulator: Optional[str] = PydanticField(default=None, max_length=120)
+    reference_number: Optional[str] = PydanticField(default=None, max_length=120)
+    notes: Optional[str] = PydanticField(default=None, max_length=2000)
+    file_id: Optional[UUID] = None
+    source_url: Optional[str] = PydanticField(default=None, max_length=2048)
+    repository_ids: List[UUID] = PydanticField(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "CircularCreate":
+        has_file = self.file_id is not None
+        cleaned_url = (self.source_url or "").strip()
+        has_url = bool(cleaned_url)
+        if has_file == has_url:
+            raise ValueError("Provide exactly one of 'file_id' or 'source_url'.")
+
+        cleaned_title = self.title.strip() if self.title is not None else None
+        self.title = cleaned_title or None
+        if has_file and self.title is None:
+            raise ValueError("'title' is required when creating from 'file_id'.")
+
+        self.source_url = cleaned_url or None
+        return self
 
 
 class CircularUpdate(BaseModel):
@@ -145,14 +163,20 @@ class CircularUpdate(BaseModel):
     repository_ids: Optional[List[UUID]] = None
 
 
-class CircularRead(CircularBase):
+class CircularRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID
     team_id: str
     uploaded_by_id: str
+    title: str
+    regulator: Optional[str] = None
+    reference_number: Optional[str] = None
+    notes: Optional[str] = None
     file_id: UUID
     file: Optional[StoredFile] = None
     status: CircularStatus
     temporal_workflow_id: Optional[str] = None
-    repositories: List[CircularRepositoryRead] = Field(default_factory=list)
+    repositories: List[CircularRepositoryRead] = PydanticField(default_factory=list)
     created_at: datetime
     updated_at: datetime

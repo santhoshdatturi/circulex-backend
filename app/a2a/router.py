@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -19,8 +20,10 @@ _CLARIFY_FALLBACK = (
 _SYSTEM_PROMPT = (
     "You are the routing layer for the Circulex Compliance Orchestrator A2A agent. "
     "Select the single most appropriate tool for the caller's request and extract its "
-    "parameters accurately. Never invent UUIDs, file_ids, or proposal_ids. "
-    "If a required parameter (such as circular_id, filename, file_id, title, or "
+    "parameters accurately. Never invent UUIDs, file_ids, URLs, or proposal_ids. "
+    "For submit_circular, either a public source_url (with optional title) OR a file_id "
+    "with title is required. "
+    "If a required parameter (such as circular_id, filename, file_id/source_url, or "
     "proposal_id) is missing and cannot be inferred from the prompt, ask a concise "
     "clarifying question in plain text instead of calling a tool."
 )
@@ -37,7 +40,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "request_upload_url",
-        "description": "Create a pre-signed S3 PUT upload URL and register a StoredFile (returns file_id and upload_url).",
+        "description": "Create a temporary file upload URL and register a file record (returns file_id and upload_url).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -92,21 +95,29 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "submit_circular",
-        "description": "Register an uploaded circular (file_id) and launch the Temporal + EC2 compliance pipeline.",
+        "description": (
+            "Submit a regulatory circular for automated compliance analysis. "
+            "Accepts either a public HTTPS source_url (PDF, HTML notification page, or "
+            "text/Markdown; title is optional and auto-detected) OR an uploaded file_id with title."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
+                "source_url": {
+                    "type": "string",
+                    "description": "Public HTTPS URL of a regulatory circular (PDF, HTML page, or text/Markdown) to download and analyze.",
+                },
                 "file_id": {
                     "type": "string",
-                    "description": "UUID from request-upload-url or list-connected-resources.",
+                    "description": "UUID from request-upload-url or list-connected-resources when not using source_url.",
                 },
                 "title": {
                     "type": "string",
-                    "description": "Title of the regulatory circular.",
+                    "description": "Title of the regulatory circular (required for file_id; optional for source_url).",
                 },
                 "regulator": {
                     "type": "string",
-                    "description": "Issuing regulator name (e.g. RBI, SEBI).",
+                    "description": "Issuing regulator name (e.g. RBI, SEBI, NPCI).",
                 },
                 "reference_number": {"type": "string"},
                 "notes": {"type": "string"},
@@ -116,13 +127,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Connected repository UUIDs to update.",
                 },
             },
-            "required": ["file_id", "title"],
             "additionalProperties": False,
         },
     },
     {
         "name": "retry_circular",
-        "description": "Restart sandbox processing for a failed regulatory circular.",
+        "description": "Restart compliance processing for a failed regulatory circular.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -185,7 +195,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "get_circular_usage",
-        "description": "Get EC2 compute, EBS storage, and AI model token billing breakdown for a regulatory circular.",
+        "description": "Get compute, storage, and AI model token billing breakdown for a regulatory circular.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -197,7 +207,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "get_team_usage_summary",
-        "description": "Get team-wide unsettled and settled EC2 compute, EBS storage, and AI usage billing summary.",
+        "description": "Get team-wide unsettled and settled compute, storage, and AI usage billing summary.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -226,7 +236,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "get_file_download_url",
-        "description": "Generate a pre-signed S3 GET URL for downloading a stored file.",
+        "description": "Generate a temporary download URL for retrieving a stored file.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -449,6 +459,9 @@ async def _call_gemini_gateway(
     return InputRequired(message="\n".join(text_parts) or _CLARIFY_FALLBACK)
 
 
+_BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+
+
 async def route_natural_language_request(raw_text: str) -> SkillRouteResult:
     """
     Uses the configured lightweight extraction model to map a natural-language
@@ -457,6 +470,8 @@ async def route_natural_language_request(raw_text: str) -> SkillRouteResult:
     cleaned = raw_text.strip()
     if not cleaned:
         return SkillMatch(skill_id="capabilities")
+    if _BARE_URL_RE.match(cleaned):
+        return SkillMatch(skill_id="submit-circular", params={"source_url": cleaned})
 
     gateway_url, api_key, model_id = _resolve_gateway_config()
     try:
