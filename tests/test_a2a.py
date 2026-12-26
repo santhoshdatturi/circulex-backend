@@ -1,6 +1,6 @@
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, override
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID, uuid4
@@ -8,10 +8,15 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from a2a.client.card_resolver import A2ACardResolver
+from a2a.server.agent_execution import RequestContext
+from a2a.server.context import ServerCallContext
+from a2a.server.events import Event, EventQueue
+from a2a.types import TaskState, TaskStatusUpdateEvent
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio.exceptions import ApplicationError
 
+from app.a2a.executor import CirculexAgentExecutor
 from app.core.config import settings
 from app.core.constants import TeamRole
 from app.core.errors import DependencyUnavailable
@@ -432,6 +437,7 @@ async def test_a2a_llm_router_openai_gemini_and_input_required(
     assert input_req.status_code == 200
     input_task = input_req.json()["result"]["task"]
     assert input_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    assert input_task["status"]["message"]["parts"][0]["data"]["status"] == "input_required"
 
     # Gemini AI Studio gateway works identically
     monkeypatch.setattr(
@@ -444,10 +450,9 @@ async def test_a2a_llm_router_openai_gemini_and_input_required(
         json=_rpc_send_message(parts=[{"text": "What can you do?"}]),
     )
     assert gemini_resp.status_code == 200
-    assert (
-        gemini_resp.json()["result"]["task"]["status"]["state"]
-        == "TASK_STATE_COMPLETED"
-    )
+    gemini_task = gemini_resp.json()["result"]["task"]
+    assert gemini_task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert gemini_task["status"]["message"]["parts"][0]["data"]["agent"] == "Circulex Compliance Orchestrator"
     assert "generativelanguage.googleapis.com" in captured_calls[-1]["url"]
 
 
@@ -462,6 +467,9 @@ async def test_a2a_authenticated_skills_require_bearer_token(
     assert resp.status_code == 200
     task = resp.json()["result"]["task"]
     assert task["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
+    auth_data = task["status"]["message"]["parts"][0]["data"]
+    assert auth_data["auth_scheme"] == "bearer"
+    assert auth_data["error"]["code"] == "authentication_required"
 
 
 async def test_a2a_end_to_end_skills_and_rbac(
@@ -1528,3 +1536,63 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         json={"source_url": pdf_url, "title": "Temporal Down"},
     )
     assert fail_resp.status_code == 503
+
+
+async def test_a2a_status_structured_data(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies status.message carries structured DataPart on internal errors and cancel."""
+    async def _boom(_payload: dict[str, Any], _raw_text: str) -> Any:
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr("app.a2a.executor._resolve_skill_and_params", _boom)
+    err_resp = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json=_rpc_send_message(parts=[{"text": "trigger error"}]),
+    )
+    assert err_resp.status_code == 200
+    err_status = err_resp.json()["result"]["task"]["status"]
+    assert err_status["state"] == "TASK_STATE_FAILED"
+    assert err_status["message"]["parts"][0]["data"]["error"]["code"] == "internal_error"
+
+    class _CaptureQueue(EventQueue):
+        def __init__(self) -> None:
+            self.events: list[Event] = []
+
+        @override
+        async def enqueue_event(self, event: Event) -> None:
+            self.events.append(event)
+
+    executor = CirculexAgentExecutor()
+    queue = _CaptureQueue()
+    await executor.cancel(
+        RequestContext(call_context=ServerCallContext()),
+        queue,
+    )
+    cancel_event = queue.events[0]
+    assert isinstance(cancel_event, TaskStatusUpdateEvent)
+    assert cancel_event.status.state == TaskState.TASK_STATE_CANCELED
+    cancel_data = cancel_event.status.message.parts[0].data.struct_value.fields
+    assert cancel_data["status"].string_value == "cancelled"
+
+
+async def test_a2a_default_version_header(client: AsyncClient) -> None:
+    """Omitting A2A-Version defaults to 1.0; explicit unsupported versions still fail."""
+    ok_resp = await client.post(
+        "/a2a",
+        json=_rpc_send_message(parts=[{"data": {"skill": "capabilities"}}]),
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+    bad_resp = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "0.3"},
+        json=_rpc_send_message(parts=[{"data": {"skill": "capabilities"}}]),
+    )
+    assert bad_resp.status_code == 200
+    bad_body = bad_resp.json()
+    assert bad_body["error"]["code"] == -32009

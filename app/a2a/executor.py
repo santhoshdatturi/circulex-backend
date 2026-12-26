@@ -273,7 +273,13 @@ class CirculexAgentExecutor(AgentExecutor):
             route = await _resolve_skill_and_params(payload, raw_text)
             if isinstance(route, InputRequired):
                 await updater.requires_input(
-                    updater.new_agent_message([Part(text=route.message)])
+                    updater.new_agent_message(
+                        [
+                            _struct_part(
+                                {"status": "input_required", "message": route.message}
+                            )
+                        ]
+                    )
                 )
                 return
 
@@ -295,17 +301,18 @@ class CirculexAgentExecutor(AgentExecutor):
                         _require_role(caller, spec.allowed_roles)
                     result, summary = await spec.handler(db, caller, route.params)
         except AuthenticationError as exc:
+            auth_payload = {
+                "error": {
+                    "code": str(exc.code),
+                    "message": (
+                        f"{exc.safe_message} Provide a Circulex Agent Bearer token "
+                        "in the 'Authorization: Bearer <token>' header."
+                    ),
+                },
+                "auth_scheme": "bearer",
+            }
             await updater.requires_auth(
-                updater.new_agent_message(
-                    [
-                        Part(
-                            text=(
-                                f"{exc.safe_message} Provide a Circulex Agent Bearer token "
-                                "(or Clerk session JWT) in the 'Authorization: Bearer <token>' header."
-                            )
-                        )
-                    ]
-                )
+                updater.new_agent_message([_struct_part(auth_payload)])
             )
             return
         except AppError as exc:
@@ -316,17 +323,19 @@ class CirculexAgentExecutor(AgentExecutor):
                 }
             }
             await updater.failed(
-                updater.new_agent_message(
-                    [_struct_part(error_payload), Part(text=exc.safe_message)]
-                )
+                updater.new_agent_message([_struct_part(error_payload)])
             )
             return
         except Exception:
             logger.exception("Unhandled error in Circulex A2A skill '%s'", skill_id)
+            error_payload = {
+                "error": {
+                    "code": "internal_error",
+                    "message": "Internal error while executing Circulex A2A skill.",
+                }
+            }
             await updater.failed(
-                updater.new_agent_message(
-                    [Part(text="Internal error while executing Circulex A2A skill.")]
-                )
+                updater.new_agent_message([_struct_part(error_payload)])
             )
             return
 
@@ -334,7 +343,9 @@ class CirculexAgentExecutor(AgentExecutor):
             [_struct_part(result), Part(text=summary)],
             name=f"{skill_id}-result",
         )
-        await updater.complete(updater.new_agent_message([Part(text=summary)]))
+        await updater.complete(
+            updater.new_agent_message([_struct_part({**result, "message": summary})])
+        )
 
     @override
     async def cancel(
@@ -348,7 +359,16 @@ class CirculexAgentExecutor(AgentExecutor):
             context.context_id or "",
         )
         await updater.cancel(
-            updater.new_agent_message([Part(text="Task cancelled by caller.")])
+            updater.new_agent_message(
+                [
+                    _struct_part(
+                        {
+                            "status": "cancelled",
+                            "message": "Task cancelled by caller.",
+                        }
+                    )
+                ]
+            )
         )
 
     def _handle_capabilities(self) -> tuple[dict[str, Any], str]:
