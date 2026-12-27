@@ -28,6 +28,9 @@ class CircularWorkflowInput:
     sandbox_task_queue: str
     sandbox_api_jwt: str = ""
     repositories: list[TargetRepositorySpec] = field(default_factory=list)
+    circular_title: str = ""
+    regulator: str | None = None
+    reference_number: str | None = None
     instance_type: str = "t3.medium"
     stop_on_pr_wait: bool = True
     boot_timeout_seconds: int = 300
@@ -81,6 +84,7 @@ class RepoPrState:
     repository_full_name: str
     pr_number: int
     pr_url: str
+    branch_name: str
     status: RepoPrStatus = RepoPrStatus.OPEN
 
 
@@ -106,6 +110,9 @@ class RunCompliancePipelineInput:
     circular_id: str
     s3_object_key: str
     repositories: list[TargetRepositorySpec] = field(default_factory=list)
+    circular_title: str = ""
+    regulator: str | None = None
+    reference_number: str | None = None
 
 
 @dataclass
@@ -115,6 +122,7 @@ class ApplyPrFeedbackInput:
     repository_full_name: str
     pr_number: int
     feedback: str
+    branch_name: str = ""
 
 
 @dataclass

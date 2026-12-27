@@ -187,6 +187,7 @@ async def test_internal_sandbox_github_token_endpoint_and_record_prs(
     upload_kwargs = mock_s3["generate_upload_url"].call_args.kwargs
     expected_s3_key = f"{upload_kwargs['scope'].value}/{upload_kwargs['object_key']}"
     assert wf_input.s3_object_key == expected_s3_key
+    assert wf_input.circular_title == "Scoped Token Circular"
     assert len(wf_input.repositories) == 1
     assert wf_input.repositories[0].full_name == "global-finbank/transaction-rules"
     sandbox_jwt = wf_input.sandbox_api_jwt

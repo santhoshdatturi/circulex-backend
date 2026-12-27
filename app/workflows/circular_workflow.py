@@ -3,7 +3,12 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, CancelledError, is_cancelled_exception
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    CancelledError,
+    is_cancelled_exception,
+)
 
 with workflow.unsafe.imports_passed_through():
     from app.workflows.contracts import (
@@ -102,16 +107,22 @@ class CircularImplementationWorkflow:
                 repository_full_name=full_name,
                 pr_number=pr.pr_number,
                 pr_url=pr.pr_url,
+                branch_name=pr.branch_name,
                 status=RepoPrStatus.OPEN,
             )
 
-    def _is_feedback_for_open_pr(self, feedback: PrReviewFeedbackSignal) -> bool:
+    def _get_open_pr(self, feedback: PrReviewFeedbackSignal) -> RepoPrState | None:
         tracked = self._repo_prs.get(feedback.repository_full_name.lower())
-        return (
+        if (
             tracked is not None
             and tracked.pr_number == feedback.pr_number
             and tracked.status == RepoPrStatus.OPEN
-        )
+        ):
+            return tracked
+        return None
+
+    def _is_feedback_for_open_pr(self, feedback: PrReviewFeedbackSignal) -> bool:
+        return self._get_open_pr(feedback) is not None
 
     def _pop_open_feedback(self) -> PrReviewFeedbackSignal | None:
         while self._pending_feedback:
@@ -154,6 +165,7 @@ class CircularImplementationWorkflow:
         self,
         payload: CircularWorkflowInput,
         feedback: PrReviewFeedbackSignal,
+        branch_name: str,
     ) -> None:
         """
         Runs `apply_pr_feedback` and cancels it promptly if the target PR closes
@@ -167,6 +179,7 @@ class CircularImplementationWorkflow:
                 repository_full_name=feedback.repository_full_name,
                 pr_number=feedback.pr_number,
                 feedback=feedback.body,
+                branch_name=branch_name,
             ),
             task_queue=payload.sandbox_task_queue,
             schedule_to_start_timeout=timedelta(seconds=payload.boot_timeout_seconds),
@@ -303,6 +316,16 @@ class CircularImplementationWorkflow:
                     break
                 continue
 
+            tracked = self._get_open_pr(feedback)
+            if tracked is None:
+                continue
+            branch_name = tracked.branch_name.strip()
+            if not branch_name:
+                raise ApplicationError(
+                    f"Missing branch_name for open PR {tracked.repository_full_name}#{tracked.pr_number}.",
+                    non_retryable=True,
+                )
+
             if self._sandbox_stopped:
                 await self._start_sandbox(
                     instance_id, payload.circular_id, retry_policy
@@ -312,7 +335,7 @@ class CircularImplementationWorkflow:
                 if not self._is_feedback_for_open_pr(feedback):
                     continue
 
-            await self._run_pr_feedback_activity(payload, feedback)
+            await self._run_pr_feedback_activity(payload, feedback, branch_name)
 
         return derive_circular_status_from_prs(self._pr_statuses(), timed_out=timed_out)
 
@@ -361,6 +384,9 @@ class CircularImplementationWorkflow:
                     circular_id=payload.circular_id,
                     s3_object_key=payload.s3_object_key,
                     repositories=payload.repositories,
+                    circular_title=payload.circular_title,
+                    regulator=payload.regulator,
+                    reference_number=payload.reference_number,
                 ),
                 result_type=list[PullRequestResult],
                 task_queue=payload.sandbox_task_queue,

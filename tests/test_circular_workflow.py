@@ -32,6 +32,7 @@ from app.workflows.contracts import (
 class _WorkflowHarness:
     events: list[str] = field(default_factory=list)
     status_updates: list[str] = field(default_factory=list)
+    pipeline_inputs: list[RunCompliancePipelineInput] = field(default_factory=list)
     applied_feedback: list[ApplyPrFeedbackInput] = field(default_factory=list)
     feedback_attempts: int = 0
     feedback_started_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -91,6 +92,7 @@ async def _run_with_workers(
     async def mock_run_compliance_pipeline(
         payload: RunCompliancePipelineInput,
     ) -> list[PullRequestResult]:
+        harness.pipeline_inputs.append(payload)
         if pipeline_error is not None:
             harness.events.append("pipeline_fail")
             raise pipeline_error
@@ -199,13 +201,13 @@ def _two_repo_workflow_input(
     pr_results = [
         PullRequestResult(
             repository_id="11111111-1111-1111-1111-111111111111",
-            branch_name=f"circulex/{circular_id}",
+            branch_name="circulex/rbi-limit-update-a1b2c3d4",
             pr_number=10,
             pr_url="https://github.com/org/repo-a/pull/10",
         ),
         PullRequestResult(
             repository_id="22222222-2222-2222-2222-222222222222",
-            branch_name=f"circulex/{circular_id}",
+            branch_name="circulex/rbi-limit-update-a1b2c3d4",
             pr_number=20,
             pr_url="https://github.com/org/repo-b/pull/20",
         ),
@@ -216,6 +218,9 @@ def _two_repo_workflow_input(
         s3_object_key="circulars/team-1/c.pdf",
         sandbox_task_queue=f"sandbox-{circular_id}",
         repositories=repos,
+        circular_title="RBI Limit Update",
+        regulator="RBI",
+        reference_number="RBI/2026/01",
         stop_on_pr_wait=True,
         pr_review_timeout_days=pr_review_timeout_days,
     )
@@ -404,6 +409,13 @@ async def test_workflow_skips_closed_pr_feedback_and_avoids_stop_start_thrashing
             "First fix",
             "Second fix",
         ]
+        assert all(
+            f.branch_name == "circulex/rbi-limit-update-a1b2c3d4"
+            for f in harness.applied_feedback
+        )
+        assert harness.pipeline_inputs[0].circular_title == "RBI Limit Update"
+        assert harness.pipeline_inputs[0].regulator == "RBI"
+        assert harness.pipeline_inputs[0].reference_number == "RBI/2026/01"
         # EC2 should start once for the batch of 2 feedbacks without stopping in between
         assert harness.events.count("start_ec2") == 1
 
@@ -572,3 +584,29 @@ async def test_workflow_early_terminate_signal_during_retention_window() -> None
         assert result == "awaiting_review"
         assert harness.terminated_event.is_set()
         assert harness.events.index("stop_ec2") < harness.events.index("terminate_ec2")
+
+
+async def test_workflow_feedback_fails_fast_without_starting_ec2_on_empty_branch_name() -> (
+    None
+):
+    wf_input, pr_results = _two_repo_workflow_input(circular_id="circ-empty-branch")
+    pr_results[0].branch_name = ""
+    async with _run_with_workers(
+        wf_input,
+        pr_results,
+        workflow_id="wf-empty-branch",
+    ) as (_env, handle, harness):
+        await handle.signal(
+            CircularImplementationWorkflow.pr_review_feedback,
+            PrReviewFeedbackSignal(
+                repository_full_name="org/repo-a",
+                pr_number=10,
+                reviewer="rev",
+                state="changes_requested",
+                body="Fix limit",
+            ),
+        )
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert harness.events.count("start_ec2") == 0
+        assert harness.applied_feedback == []
