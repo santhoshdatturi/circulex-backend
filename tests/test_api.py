@@ -822,10 +822,10 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
         {
             "circular_id": circular_id,
             "team_id": team_id,
-            "change_scope": "maker_checker_db",
+            "change_scope": "db_only",
             "summary": "Reduce UPI cool-off cap to 25,000 INR.",
             "impact_analysis": "Affects payments-gateway limits table.",
-            "change_overview": "Prepared 1 Maker-Checker parameter proposal.",
+            "change_overview": "Prepared 1 DB parameter proposal.",
             "clause_references": ["4.1"],
             "obligation_mappings": [
                 {
@@ -875,12 +875,12 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     assert fetched.status_code == 200
     body = fetched.json()
     assert body["report_available"] is True
-    assert body["change_scope"] == "maker_checker_db"
+    assert body["change_scope"] == "db_only"
     assert len(body["parameter_proposals"]) == 1
     prop_id = body["parameter_proposals"][0]["proposal_id"]
-    assert body["parameter_proposals"][0]["status"] == "pending_maker"
+    assert body["parameter_proposals"][0]["status"] == "pending_submission"
 
-    # Maker submits with updated proposed value
+    # Submitter submits with updated proposed value
     submitted = await client.post(
         f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/submit",
         headers=analyst_headers,
@@ -890,10 +890,10 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
         },
     )
     assert submitted.status_code == 200
-    assert submitted.json()["status"] == "pending_checker"
-    assert submitted.json()["maker_user_id"] == "maker_1"
+    assert submitted.json()["status"] == "pending_review"
+    assert submitted.json()["submitted_by_user_id"] == "maker_1"
 
-    # Same user as non-admin reviewer cannot approve own Maker submission
+    # Same user as non-admin reviewer cannot approve own submission
     self_approve = await client.post(
         f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/decide",
         headers=same_user_reviewer_headers,
@@ -909,7 +909,7 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     )
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"
-    assert approved.json()["checker_user_id"] == "checker_1"
+    assert approved.json()["reviewed_by_user_id"] == "checker_1"
 
     # Maker/Analyst marks proposal applied
     applied = await client.post(

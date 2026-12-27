@@ -148,7 +148,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "get_compliance_report",
-        "description": "Retrieve parsed clauses, obligation mappings, parameter changes, and Maker-Checker proposals for a circular.",
+        "description": "Retrieve parsed clauses, obligation mappings, parameter changes, and DB parameter proposals for a circular.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -160,7 +160,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "manage_parameter_proposal",
-        "description": "Submit a maker value, record a checker approve/reject decision, or mark an approved proposal applied.",
+        "description": "Submit a proposed DB parameter value, record an approve/reject review decision, or mark an approved proposal applied.",
         "parameters": {
             "type": "object",
             "properties": {

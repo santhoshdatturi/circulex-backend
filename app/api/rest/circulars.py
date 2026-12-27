@@ -153,7 +153,7 @@ async def get_circular_compliance_report(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ComplianceReportRead:
-    """Returns the compliance report and Maker-Checker parameter proposals for a circular."""
+    """Returns the compliance report and DB parameter proposals for a circular."""
     return await compliance_report_service.get_compliance_report(
         db,
         circular_id=circular_id,
@@ -173,7 +173,7 @@ async def submit_parameter_proposal(
     team_id: Annotated[str, Depends(require_team_analyst)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ParameterProposalView:
-    """Maker step: submits or updates a proposed parameter value for checker verification."""
+    """Submits or updates a proposed DB parameter value for review."""
     return await compliance_report_service.submit_maker_proposal(
         db,
         circular_id=circular_id,
@@ -197,7 +197,7 @@ async def decide_parameter_proposal(
     team_role: Annotated[TeamRole, Depends(get_current_team_role)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ParameterProposalView:
-    """Checker step: approves or rejects a maker-submitted parameter change proposal."""
+    """Approves or rejects a submitted DB parameter change proposal."""
     return await compliance_report_service.decide_checker_proposal(
         db,
         circular_id=circular_id,
@@ -221,7 +221,7 @@ async def apply_parameter_proposal(
     team_id: Annotated[str, Depends(require_team_analyst)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ParameterProposalView:
-    """Marks a checker-approved parameter proposal as applied."""
+    """Marks an approved DB parameter proposal as applied."""
     return await compliance_report_service.apply_parameter_proposal(
         db,
         circular_id=circular_id,

@@ -691,7 +691,7 @@ async def test_a2a_end_to_end_skills_and_rbac(
     assert maker_resp.status_code == 200
     assert (
         _extract_artifact_data(maker_resp.json())["proposal"]["status"]
-        == "pending_checker"
+        == "pending_review"
     )
 
     checker_resp = await client.post(

@@ -413,7 +413,7 @@ class CircularImplementationWorkflow:
             next_status = "pr_open" if pr_results else "awaiting_review"
             await self._update_status(payload.circular_id, next_status, default_retry)
 
-            # If no PRs were opened (e.g. Maker-Checker DB parameter proposals only),
+            # If no PRs were opened (e.g. DB parameter proposals only),
             # skip the GitHub PR review wait.
             if not pr_results:
                 final_status = "awaiting_review"

@@ -109,6 +109,22 @@ async def _save_reviews(
         ) from exc
 
 
+_LEGACY_PROPOSAL_STATUS_MAP: dict[str, ParameterProposalReviewStatus] = {
+    "pending_maker": ParameterProposalReviewStatus.PENDING_SUBMISSION,
+    "pending_checker": ParameterProposalReviewStatus.PENDING_REVIEW,
+}
+
+
+def _resolve_proposal_status(raw_status: Any) -> ParameterProposalReviewStatus:
+    """Resolve persisted proposal status, mapping legacy maker/checker values."""
+    if not raw_status:
+        return ParameterProposalReviewStatus.PENDING_SUBMISSION
+    value = str(raw_status)
+    if value in _LEGACY_PROPOSAL_STATUS_MAP:
+        return _LEGACY_PROPOSAL_STATUS_MAP[value]
+    return ParameterProposalReviewStatus(value)
+
+
 def _merge_proposals(
     report_data: dict[str, Any],
     reviews: dict[str, dict[str, Any]],
@@ -126,6 +142,7 @@ def _merge_proposals(
             or f"prop-{idx}-{item.get('policy_id', 'pol')}-{item.get('parameter_key', 'param')}"
         )
         review = reviews.get(proposal_id, {})
+        submitted_value = review.get("submitted_value") or review.get("maker_value")
         views.append(
             ParameterProposalView(
                 proposal_id=proposal_id,
@@ -136,23 +153,30 @@ def _merge_proposals(
                 parameter_key=str(item.get("parameter_key") or ""),
                 current_value=str(item.get("current_value") or ""),
                 proposed_value=str(
-                    review.get("maker_value") or item.get("proposed_value") or ""
+                    submitted_value or item.get("proposed_value") or ""
                 ),
                 unit=str(item.get("unit") or ""),
                 rationale=str(item.get("rationale") or ""),
-                status=ParameterProposalReviewStatus(
-                    str(
-                        review.get("status")
-                        or ParameterProposalReviewStatus.PENDING_MAKER
-                    )
+                status=_resolve_proposal_status(review.get("status")),
+                submitted_value=submitted_value,
+                submitted_by_user_id=(
+                    review.get("submitted_by_user_id") or review.get("maker_user_id")
                 ),
-                maker_value=review.get("maker_value"),
-                maker_user_id=review.get("maker_user_id"),
-                maker_note=review.get("maker_note"),
-                maker_submitted_at=review.get("maker_submitted_at"),
-                checker_user_id=review.get("checker_user_id"),
-                checker_note=review.get("checker_note"),
-                checker_decided_at=review.get("checker_decided_at"),
+                submission_note=(
+                    review.get("submission_note") or review.get("maker_note")
+                ),
+                submitted_at=(
+                    review.get("submitted_at") or review.get("maker_submitted_at")
+                ),
+                reviewed_by_user_id=(
+                    review.get("reviewed_by_user_id") or review.get("checker_user_id")
+                ),
+                review_note=(
+                    review.get("review_note") or review.get("checker_note")
+                ),
+                reviewed_at=(
+                    review.get("reviewed_at") or review.get("checker_decided_at")
+                ),
                 applied_by_user_id=review.get("applied_by_user_id"),
                 applied_at=review.get("applied_at"),
             )
@@ -185,16 +209,17 @@ async def get_compliance_report(
         if isinstance(item, dict)
     ]
     proposals = _merge_proposals(report_data, reviews)
-    resolved_scope = str(
+    raw_scope = str(
         report_data.get("change_scope")
         or (
             "code_and_db"
             if proposals and changes
-            else "maker_checker_db"
+            else "db_only"
             if proposals
             else "code_only"
         )
     )
+    resolved_scope = "db_only" if raw_scope == "maker_checker_db" else raw_scope
     return ComplianceReportRead(
         circular_id=circular_id,
         report_available=True,
@@ -262,14 +287,14 @@ async def submit_maker_proposal(
     )
     now_iso = datetime.now(UTC).isoformat()
     reviews[proposal_id] = {
-        "status": str(ParameterProposalReviewStatus.PENDING_CHECKER),
-        "maker_value": cleaned_value,
-        "maker_user_id": user_id,
-        "maker_note": payload.note.strip() if payload.note else None,
-        "maker_submitted_at": now_iso,
-        "checker_user_id": None,
-        "checker_note": None,
-        "checker_decided_at": None,
+        "status": str(ParameterProposalReviewStatus.PENDING_REVIEW),
+        "submitted_value": cleaned_value,
+        "submitted_by_user_id": user_id,
+        "submission_note": payload.note.strip() if payload.note else None,
+        "submitted_at": now_iso,
+        "reviewed_by_user_id": None,
+        "review_note": None,
+        "reviewed_at": None,
         "applied_by_user_id": None,
         "applied_at": None,
     }
@@ -294,12 +319,12 @@ async def decide_checker_proposal(
         circular_id=circular_id,
         proposal_id=proposal_id,
     )
-    if target.status != ParameterProposalReviewStatus.PENDING_CHECKER:
+    if target.status != ParameterProposalReviewStatus.PENDING_REVIEW:
         raise ConflictError(
-            "Only proposals pending checker verification can be approved or rejected.",
+            "Only proposals pending review can be approved or rejected.",
             context={"proposal_id": proposal_id, "status": str(target.status)},
         )
-    if target.maker_user_id == user_id and team_role != TeamRole.ADMIN:
+    if target.submitted_by_user_id == user_id and team_role != TeamRole.ADMIN:
         raise Forbidden(
             "A different team reviewer must verify this parameter change.",
             context={"proposal_id": proposal_id, "user_id": user_id},
@@ -314,9 +339,9 @@ async def decide_checker_proposal(
     entry.update(
         {
             "status": str(next_status),
-            "checker_user_id": user_id,
-            "checker_note": payload.note.strip() if payload.note else None,
-            "checker_decided_at": datetime.now(UTC).isoformat(),
+            "reviewed_by_user_id": user_id,
+            "review_note": payload.note.strip() if payload.note else None,
+            "reviewed_at": datetime.now(UTC).isoformat(),
         }
     )
     reviews[proposal_id] = entry

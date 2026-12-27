@@ -7,8 +7,8 @@ from pydantic import BaseModel, Field
 
 
 class ParameterProposalReviewStatus(StrEnum):
-    PENDING_MAKER = "pending_maker"
-    PENDING_CHECKER = "pending_checker"
+    PENDING_SUBMISSION = "pending_submission"
+    PENDING_REVIEW = "pending_review"
     APPROVED = "approved"
     REJECTED = "rejected"
     APPLIED = "applied"
@@ -25,14 +25,14 @@ class ParameterProposalView(BaseModel):
     proposed_value: str
     unit: str = ""
     rationale: str = ""
-    status: ParameterProposalReviewStatus = ParameterProposalReviewStatus.PENDING_MAKER
-    maker_value: Optional[str] = None
-    maker_user_id: Optional[str] = None
-    maker_note: Optional[str] = None
-    maker_submitted_at: Optional[datetime] = None
-    checker_user_id: Optional[str] = None
-    checker_note: Optional[str] = None
-    checker_decided_at: Optional[datetime] = None
+    status: ParameterProposalReviewStatus = ParameterProposalReviewStatus.PENDING_SUBMISSION
+    submitted_value: Optional[str] = None
+    submitted_by_user_id: Optional[str] = None
+    submission_note: Optional[str] = None
+    submitted_at: Optional[datetime] = None
+    reviewed_by_user_id: Optional[str] = None
+    review_note: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
     applied_by_user_id: Optional[str] = None
     applied_at: Optional[datetime] = None
 

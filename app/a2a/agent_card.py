@@ -132,7 +132,7 @@ def build_circulex_skills() -> list[AgentSkill]:
             description=(
                 "Fetches the generated compliance report for a circular, including "
                 "clause references, bank obligation mappings, code/parameter changes, impact "
-                "analysis, and Maker-Checker parameter proposals."
+                "analysis, and DB parameter proposals."
             ),
             tags=["compliance-report", "clauses", "obligations", "backtesting"],
             examples=[
@@ -145,13 +145,13 @@ def build_circulex_skills() -> list[AgentSkill]:
         ),
         AgentSkill(
             id="manage-parameter-proposal",
-            name="Maker-Checker Parameter Governance",
+            name="DB Parameter Governance",
             description=(
-                "Executes Maker-Checker governance steps on a bank parameter proposal: "
+                "Executes governance steps on a bank DB parameter proposal: "
                 "'submit' (analyst/admin submits value), 'decide' (reviewer/admin approves "
                 "or rejects), or 'apply' (analyst/admin marks approved proposal applied)."
             ),
-            tags=["maker-checker", "governance", "parameters", "approval"],
+            tags=["db-parameters", "governance", "parameters", "approval"],
             examples=[
                 (
                     '{"skill": "manage-parameter-proposal", "action": "submit", '
@@ -310,7 +310,7 @@ def build_circulex_agent_card(base_url: str = settings.BACKEND_API_URL) -> Agent
             "obligations and maps them against connected bank policies, implements the "
             "required compliance updates across repository code, business rules, "
             "parameters, and verification tests, opens review-ready pull requests, and "
-            "exposes structured compliance reports, Maker-Checker parameter governance, "
+            "exposes structured compliance reports, DB parameter governance, "
             "and workspace/usage inspection."
         ),
         version="0.1.0",

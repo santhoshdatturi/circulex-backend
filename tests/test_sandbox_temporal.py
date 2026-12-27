@@ -715,7 +715,7 @@ async def test_sandbox_mcp_servers_endpoint_returns_active_team_servers(
             McpServer(
                 team_id="team-1",
                 created_by_id="user-admin",
-                name="maker-checker",
+                name="db-parameters",
                 url="https://mcp.bank.example.com/mc",
                 transport=McpTransport.STREAMABLE_HTTP,
                 auth_type=McpAuthType.API_KEY,
@@ -748,7 +748,7 @@ async def test_sandbox_mcp_servers_endpoint_returns_active_team_servers(
     assert payload["circular_id"] == circular_id
     assert [s["name"] for s in payload["servers"]] == [
         "core-banking",
-        "maker-checker",
+        "db-parameters",
     ]
     assert payload["servers"][0]["headers"] == {
         "Authorization": "Bearer bank-bearer-secret"
