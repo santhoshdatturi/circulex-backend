@@ -27,12 +27,10 @@ from app.models.circular import (
     RegulatoryCircular,
 )
 from app.models.compliance_report import (
-    ApplyProposalRequest,
     CheckerDecisionRequest,
     ComplianceReportRead,
     MakerSubmitRequest,
     ObligationMappingView,
-    ParameterChangeView,
     ParameterProposalReviewStatus,
     ParameterProposalView,
 )
@@ -112,6 +110,7 @@ async def _save_reviews(
 _LEGACY_PROPOSAL_STATUS_MAP: dict[str, ParameterProposalReviewStatus] = {
     "pending_maker": ParameterProposalReviewStatus.PENDING_SUBMISSION,
     "pending_checker": ParameterProposalReviewStatus.PENDING_REVIEW,
+    "applied": ParameterProposalReviewStatus.APPROVED,
 }
 
 
@@ -148,6 +147,9 @@ def _merge_proposals(
                 proposal_id=proposal_id,
                 clause_id=str(item.get("clause_id") or ""),
                 bank_policy_ref=str(item.get("bank_policy_ref") or ""),
+                mcp_source=(
+                    str(item["mcp_source"]) if item.get("mcp_source") else None
+                ),
                 policy_id=str(item.get("policy_id") or ""),
                 service_or_table=str(item.get("service_or_table") or ""),
                 parameter_key=str(item.get("parameter_key") or ""),
@@ -177,8 +179,6 @@ def _merge_proposals(
                 reviewed_at=(
                     review.get("reviewed_at") or review.get("checker_decided_at")
                 ),
-                applied_by_user_id=review.get("applied_by_user_id"),
-                applied_at=review.get("applied_at"),
             )
         )
     return views
@@ -203,21 +203,9 @@ async def get_compliance_report(
         for item in report_data.get("obligation_mappings", [])
         if isinstance(item, dict)
     ]
-    changes = [
-        ParameterChangeView.model_validate(item)
-        for item in report_data.get("parameter_changes", [])
-        if isinstance(item, dict)
-    ]
     proposals = _merge_proposals(report_data, reviews)
     raw_scope = str(
-        report_data.get("change_scope")
-        or (
-            "code_and_db"
-            if proposals and changes
-            else "db_only"
-            if proposals
-            else "code_only"
-        )
+        report_data.get("change_scope") or ("db_only" if proposals else "code_only")
     )
     resolved_scope = "db_only" if raw_scope == "maker_checker_db" else raw_scope
     return ComplianceReportRead(
@@ -226,13 +214,11 @@ async def get_compliance_report(
         change_scope=resolved_scope,
         summary=str(report_data.get("summary") or ""),
         impact_analysis=str(report_data.get("impact_analysis") or ""),
-        change_overview=str(report_data.get("change_overview") or ""),
         clause_references=[
             str(c) for c in report_data.get("clause_references", []) if c
         ],
         obligation_mappings=mappings,
         parameter_proposals=proposals,
-        parameter_changes=changes,
     )
 
 
@@ -271,12 +257,9 @@ async def submit_maker_proposal(
         circular_id=circular_id,
         proposal_id=proposal_id,
     )
-    if target.status in (
-        ParameterProposalReviewStatus.APPROVED,
-        ParameterProposalReviewStatus.APPLIED,
-    ):
+    if target.status == ParameterProposalReviewStatus.APPROVED:
         raise ConflictError(
-            "Approved or applied proposals cannot be re-submitted.",
+            "Approved proposals cannot be re-submitted.",
             context={"proposal_id": proposal_id, "status": str(target.status)},
         )
 
@@ -295,8 +278,6 @@ async def submit_maker_proposal(
         "reviewed_by_user_id": None,
         "review_note": None,
         "reviewed_at": None,
-        "applied_by_user_id": None,
-        "applied_at": None,
     }
     await _save_reviews(team_id=team_id, circular_id=circular_id, reviews=reviews)
     merged = _merge_proposals(report_data, reviews)
@@ -313,7 +294,12 @@ async def decide_checker_proposal(
     team_role: TeamRole,
     payload: CheckerDecisionRequest,
 ) -> ParameterProposalView:
-    await _load_team_circular(db, circular_id=circular_id, team_id=team_id)
+    circular = await _load_team_circular(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+        with_repositories=True,
+    )
     report_data, reviews, target = await _load_report_and_proposal(
         team_id=team_id,
         circular_id=circular_id,
@@ -346,62 +332,20 @@ async def decide_checker_proposal(
     )
     reviews[proposal_id] = entry
     await _save_reviews(team_id=team_id, circular_id=circular_id, reviews=reviews)
-    merged = _merge_proposals(report_data, reviews)
-    return next(p for p in merged if p.proposal_id == proposal_id)
-
-
-async def apply_parameter_proposal(
-    db: AsyncSession,
-    *,
-    circular_id: UUID,
-    team_id: str,
-    proposal_id: str,
-    user_id: str,
-    payload: ApplyProposalRequest,
-) -> ParameterProposalView:
-    circular = await _load_team_circular(
-        db,
-        circular_id=circular_id,
-        team_id=team_id,
-        with_repositories=True,
-    )
-    report_data, reviews, target = await _load_report_and_proposal(
-        team_id=team_id,
-        circular_id=circular_id,
-        proposal_id=proposal_id,
-    )
-    if target.status != ParameterProposalReviewStatus.APPROVED:
-        raise ConflictError(
-            "Only checker-approved proposals can be marked applied.",
-            context={"proposal_id": proposal_id, "status": str(target.status)},
-        )
-
-    entry = dict(reviews.get(proposal_id, {}))
-    entry.update(
-        {
-            "status": str(ParameterProposalReviewStatus.APPLIED),
-            "applied_by_user_id": user_id,
-            "applied_at": datetime.now(UTC).isoformat(),
-        }
-    )
-    if payload.note and payload.note.strip():
-        entry["apply_note"] = payload.note.strip()
-    reviews[proposal_id] = entry
-    await _save_reviews(team_id=team_id, circular_id=circular_id, reviews=reviews)
 
     merged = _merge_proposals(report_data, reviews)
-    all_applied = all(p.status == ParameterProposalReviewStatus.APPLIED for p in merged)
-    all_repos_done = all(
-        link.status == CircularRepositoryStatus.MERGED for link in circular.repositories
-    )
     if (
-        all_applied
-        and all_repos_done
+        next_status == ParameterProposalReviewStatus.APPROVED
         and circular.status
         in (
             CircularStatus.AWAITING_REVIEW,
             CircularStatus.PR_OPEN,
             CircularStatus.PARTIALLY_MERGED,
+        )
+        and all(p.status == ParameterProposalReviewStatus.APPROVED for p in merged)
+        and all(
+            link.status == CircularRepositoryStatus.MERGED
+            for link in circular.repositories
         )
     ):
         circular.status = CircularStatus.MERGED

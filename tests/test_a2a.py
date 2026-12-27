@@ -615,10 +615,9 @@ async def test_a2a_end_to_end_skills_and_rbac(
     # Mock S3 compliance report & test natural-language report + Maker-Checker governance
     report_doc = {
         "circular_id": circular_id,
-        "change_scope": "code_and_parameters",
+        "change_scope": "code_and_db",
         "summary": "Updated KYC threshold",
         "impact_analysis": "Low latency impact",
-        "change_overview": "Threshold updated from 25000 to 50000",
         "clause_references": ["Clause 4.2"],
         "obligation_mappings": [],
         "parameter_proposals": [
@@ -626,6 +625,7 @@ async def test_a2a_end_to_end_skills_and_rbac(
                 "proposal_id": "prop-1",
                 "clause_id": "Clause 4.2",
                 "bank_policy_ref": "POL-KYC-01",
+                "mcp_source": "kyc__get_policy",
                 "policy_id": "kyc_limit",
                 "service_or_table": "kyc_rules",
                 "parameter_key": "max_unverified_amount",
@@ -635,7 +635,6 @@ async def test_a2a_end_to_end_skills_and_rbac(
                 "rationale": "Mandatory RBI cap",
             }
         ],
-        "parameter_changes": [],
     }
     stored_objects: dict[str, bytes] = {
         f"org_team_a/{circular_id}/compliance_report.json": json.dumps(
@@ -674,7 +673,7 @@ async def test_a2a_end_to_end_skills_and_rbac(
     report_data = _extract_artifact_data(report_resp.json())
     assert report_data["report"]["parameter_proposals"][0]["proposal_id"] == "prop-1"
 
-    # Maker submit (analyst) -> Checker approve (reviewer) -> Apply (analyst)
+    # Maker submit (analyst) -> Checker approve (reviewer)
     maker_resp = await client.post(
         "/a2a",
         headers={**analyst_headers, "A2A-Version": "1.0"},
@@ -721,26 +720,6 @@ async def test_a2a_end_to_end_skills_and_rbac(
     assert (
         _extract_artifact_data(checker_resp.json())["proposal"]["status"] == "approved"
     )
-
-    apply_resp = await client.post(
-        "/a2a",
-        headers={**analyst_headers, "A2A-Version": "1.0"},
-        json=_rpc_send_message(
-            parts=[
-                {
-                    "data": {
-                        "skill": "manage-parameter-proposal",
-                        "action": "apply",
-                        "circular_id": circular_id,
-                        "proposal_id": "prop-1",
-                        "note": "Applied via A2A",
-                    }
-                }
-            ]
-        ),
-    )
-    assert apply_resp.status_code == 200
-    assert _extract_artifact_data(apply_resp.json())["proposal"]["status"] == "applied"
 
     # List connected resources via A2A
     resources_resp = await client.post(

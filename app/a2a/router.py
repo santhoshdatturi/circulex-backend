@@ -160,11 +160,11 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "manage_parameter_proposal",
-        "description": "Submit a proposed DB parameter value, record an approve/reject review decision, or mark an approved proposal applied.",
+        "description": "Submit a proposed DB parameter value or record an approve/reject review decision.",
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["submit", "decide", "apply"]},
+                "action": {"type": "string", "enum": ["submit", "decide"]},
                 "circular_id": {"type": "string", "description": "Circular UUID."},
                 "proposal_id": {
                     "type": "string",

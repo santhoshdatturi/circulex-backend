@@ -20,7 +20,6 @@ from app.models.circular import (
     CircularUpdate,
 )
 from app.models.compliance_report import (
-    ApplyProposalRequest,
     CheckerDecisionRequest,
     ComplianceReportRead,
     MakerSubmitRequest,
@@ -204,28 +203,5 @@ async def decide_parameter_proposal(
         proposal_id=proposal_id,
         user_id=user_id,
         team_role=team_role,
-        payload=payload,
-    )
-
-
-@router.post(
-    "/{circular_id}/parameter-proposals/{proposal_id}/apply",
-    response_model=ParameterProposalView,
-)
-async def apply_parameter_proposal(
-    circular_id: UUID,
-    proposal_id: str,
-    payload: ApplyProposalRequest,
-    user_id: Annotated[str, Depends(get_current_user_id)],
-    team_id: Annotated[str, Depends(require_team_analyst)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ParameterProposalView:
-    """Marks an approved DB parameter proposal as applied."""
-    return await compliance_report_service.apply_parameter_proposal(
-        db,
-        circular_id=circular_id,
-        team_id=team_id,
-        proposal_id=proposal_id,
-        user_id=user_id,
         payload=payload,
     )

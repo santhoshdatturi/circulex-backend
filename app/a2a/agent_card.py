@@ -148,8 +148,8 @@ def build_circulex_skills() -> list[AgentSkill]:
             name="DB Parameter Governance",
             description=(
                 "Executes governance steps on a bank DB parameter proposal: "
-                "'submit' (analyst/admin submits value), 'decide' (reviewer/admin approves "
-                "or rejects), or 'apply' (analyst/admin marks approved proposal applied)."
+                "'submit' (analyst/admin submits value) or 'decide' (reviewer/admin approves "
+                "or rejects)."
             ),
             tags=["db-parameters", "governance", "parameters", "approval"],
             examples=[

@@ -49,7 +49,6 @@ from app.models.circular import (
     CircularUpdate,
 )
 from app.models.compliance_report import (
-    ApplyProposalRequest,
     CheckerDecisionRequest,
     MakerSubmitRequest,
 )
@@ -589,25 +588,8 @@ class CirculexAgentExecutor(AgentExecutor):
                 team_role=caller.team_role,
                 payload=req,
             )
-        elif action == "apply":
-            _require_role(caller, _ANALYST_ROLES)
-            req = _validate_model(
-                ApplyProposalRequest,
-                {"note": params.get("note")},
-                label="apply",
-            )
-            view = await compliance_report_service.apply_parameter_proposal(
-                db,
-                circular_id=circular_id,
-                team_id=caller.team_id,
-                proposal_id=proposal_id,
-                user_id=caller.user_id,
-                payload=req,
-            )
         else:
-            raise ValidationFailed(
-                "'action' must be one of 'submit', 'decide', or 'apply'."
-            )
+            raise ValidationFailed("'action' must be one of 'submit' or 'decide'.")
 
         return (
             {"proposal": view.model_dump(mode="json")},

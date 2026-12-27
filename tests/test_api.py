@@ -825,7 +825,6 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
             "change_scope": "db_only",
             "summary": "Reduce UPI cool-off cap to 25,000 INR.",
             "impact_analysis": "Affects payments-gateway limits table.",
-            "change_overview": "Prepared 1 DB parameter proposal.",
             "clause_references": ["4.1"],
             "obligation_mappings": [
                 {
@@ -841,6 +840,7 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
                     "proposal_id": "prop-1-UPI-301-UPI_NEW_PAYEE_CAP_INR",
                     "clause_id": "4.1",
                     "bank_policy_ref": "UPI-301",
+                    "mcp_source": "payments__get_policy_detail",
                     "policy_id": "UPI-301",
                     "service_or_table": "beneficiary_transfer_limits.max_amount_inr",
                     "parameter_key": "UPI_NEW_PAYEE_CAP_INR",
@@ -850,7 +850,6 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
                     "rationale": "Matches RBI Clause 4.1 cap.",
                 }
             ],
-            "parameter_changes": [],
         }
     ).encode("utf-8")
 
@@ -876,9 +875,16 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     body = fetched.json()
     assert body["report_available"] is True
     assert body["change_scope"] == "db_only"
+    assert body["clause_references"] == ["4.1"]
+    assert body["obligation_mappings"][0]["mcp_source"] == "payments__get_policy_detail"
+    assert "change_overview" not in body
+    assert "parameter_changes" not in body
+    assert "verification_results" not in body
     assert len(body["parameter_proposals"]) == 1
-    prop_id = body["parameter_proposals"][0]["proposal_id"]
-    assert body["parameter_proposals"][0]["status"] == "pending_submission"
+    prop = body["parameter_proposals"][0]
+    prop_id = prop["proposal_id"]
+    assert prop["mcp_source"] == "payments__get_policy_detail"
+    assert prop["status"] == "pending_submission"
 
     # Submitter submits with updated proposed value
     submitted = await client.post(
@@ -901,7 +907,7 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     )
     assert self_approve.status_code == 403
 
-    # Different reviewer approves
+    # Different reviewer approves -> completes awaiting_review circular
     approved = await client.post(
         f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/decide",
         headers=reviewer_headers,
@@ -910,15 +916,6 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"
     assert approved.json()["reviewed_by_user_id"] == "checker_1"
-
-    # Maker/Analyst marks proposal applied
-    applied = await client.post(
-        f"{API}/circulars/{circular_id}/parameter-proposals/{prop_id}/apply",
-        headers=analyst_headers,
-        json={"note": "Updated in core DB"},
-    )
-    assert applied.status_code == 200
-    assert applied.json()["status"] == "applied"
 
     completed_circular = (
         await client.get(f"{API}/circulars/{circular_id}", headers=analyst_headers)
