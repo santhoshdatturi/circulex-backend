@@ -425,13 +425,13 @@ class CirculexAgentExecutor(AgentExecutor):
     ) -> tuple[dict[str, Any], str]:
         if params.get("circular_id"):
             circular_id = _require_uuid(params, "circular_id")
-            circular = await circular_service.get_circular(
+            circular_read = await circular_service.get_circular_read(
                 db, circular_id=circular_id, team_id=caller.team_id
             )
-            data = CircularRead.model_validate(circular).model_dump(mode="json")
+            data = circular_read.model_dump(mode="json")
             return (
                 {"circular": data},
-                f"Circular '{circular.title}' ({circular.id}) has status '{circular.status}'.",
+                f"Circular '{circular_read.title}' ({circular_read.id}) has status '{circular_read.status}'.",
             )
 
         raw_status = params.get("status")

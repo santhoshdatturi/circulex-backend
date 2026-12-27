@@ -10,7 +10,7 @@ from sqlmodel import col, select
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from app.core.errors import ValidationFailed
+from app.core.errors import ExternalServiceFailed, ValidationFailed
 from app.core.pricing import ensure_pricing_fresh, get_ebs_hourly_rate
 from app.infrastructure.database import async_session_factory
 from app.infrastructure.providers import ec2 as ec2_provider
@@ -305,10 +305,32 @@ async def ingest_circular_url_and_start_sandbox(
                     payload.source_url
                 )
             except ValidationFailed as exc:
+                lower_msg = exc.safe_message.lower()
+                err_code = (
+                    "url_unsupported_format"
+                    if "unsupported" in lower_msg
+                    or "readable circular content" in lower_msg
+                    or "enough content" in lower_msg
+                    else "url_invalid"
+                )
                 raise ApplicationError(
                     exc.safe_message,
-                    type="ValidationFailed",
+                    {
+                        "error_code": err_code,
+                        "safe_message": exc.safe_message,
+                    },
+                    type=err_code,
                     non_retryable=True,
+                ) from exc
+            except ExternalServiceFailed as exc:
+                raise ApplicationError(
+                    exc.safe_message,
+                    {
+                        "error_code": "url_unreachable",
+                        "safe_message": exc.safe_message,
+                    },
+                    type="url_unreachable",
+                    non_retryable=False,
                 ) from exc
 
             stored_file = await storage_service.create_uploaded_file_from_bytes(
@@ -351,24 +373,81 @@ async def ingest_circular_url_and_start_sandbox(
 
 @activity.defn(name="update_circular_status")
 async def update_circular_status(payload: UpdateCircularStatusInput) -> None:
-    """Persists circular workflow status transitions."""
+    """Persists circular workflow status transitions and safe failure details."""
     now = datetime.now(UTC)
+    circular_uuid = UUID(payload.circular_id)
+    circular_values: dict[str, object] = {
+        "status": CircularStatus(payload.status),
+        "updated_at": now,
+    }
+    if payload.clear_error:
+        circular_values["error_code"] = None
+        circular_values["error_message"] = None
+        circular_values["failed_at"] = None
+    elif payload.error_code is not None or payload.error_message is not None:
+        circular_values["error_code"] = (
+            payload.error_code[:64] if payload.error_code else None
+        )
+        circular_values["error_message"] = (
+            payload.error_message[:500] if payload.error_message else None
+        )
+        circular_values["failed_at"] = now
+
     async with async_session_factory() as session:
         await session.execute(
             sa_update(RegulatoryCircular)
-            .where(col(RegulatoryCircular.id) == UUID(payload.circular_id))
-            .values(status=CircularStatus(payload.status), updated_at=now)
+            .where(col(RegulatoryCircular.id) == circular_uuid)
+            .values(**circular_values)
         )
-        if payload.error_message:
+
+        if payload.clear_repo_errors:
+            await session.execute(
+                sa_update(CircularRepository)
+                .where(col(CircularRepository.circular_id) == circular_uuid)
+                .values(error_code=None, error_message=None, updated_at=now)
+            )
+
+        if payload.repo_errors:
+            repo_uuids = [UUID(repo_err.repository_id) for repo_err in payload.repo_errors]
+            links_by_repo_id = {
+                link.repository_id: link
+                for link in (
+                    await session.execute(
+                        select(CircularRepository).where(
+                            col(CircularRepository.circular_id) == circular_uuid,
+                            col(CircularRepository.repository_id).in_(repo_uuids),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            }
+            for repo_err in payload.repo_errors:
+                repo_link = links_by_repo_id.get(UUID(repo_err.repository_id))
+                if repo_link is None:
+                    continue
+                if repo_link.status in (
+                    CircularRepositoryStatus.PENDING,
+                    CircularRepositoryStatus.IN_PROGRESS,
+                ):
+                    repo_link.status = CircularRepositoryStatus.FAILED
+                repo_link.error_code = repo_err.error_code[:64]
+                repo_link.error_message = repo_err.error_message[:500]
+                repo_link.updated_at = now
+                session.add(repo_link)
+
+        raw_detail = payload.raw_error or payload.error_message
+        if raw_detail:
             sandbox = await _find_target_sandbox(session, payload.circular_id)
             if sandbox is not None:
-                sandbox.status = SandboxStatus.FAILED
-                sandbox.last_error = payload.error_message[:2000]
+                sandbox.last_error = raw_detail[:2000]
                 sandbox.updated_at = now
+                if payload.status == CircularStatus.FAILED.value:
+                    sandbox.status = SandboxStatus.FAILED
+                    await usage_service.close_open_compute_intervals(
+                        session, sandbox=sandbox, ended_at=now
+                    )
                 session.add(sandbox)
-                await usage_service.close_open_compute_intervals(
-                    session, sandbox=sandbox, ended_at=now
-                )
         await session.commit()
 
 
@@ -395,6 +474,8 @@ async def record_circular_pull_requests(
                     pr_number=pr.pr_number,
                     pr_url=pr.pr_url,
                     status=CircularRepositoryStatus.PR_OPEN,
+                    error_code=None,
+                    error_message=None,
                     updated_at=now,
                 )
             )

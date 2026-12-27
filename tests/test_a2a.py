@@ -20,7 +20,8 @@ from app.a2a.executor import CirculexAgentExecutor
 from app.core.config import settings
 from app.core.constants import TeamRole
 from app.core.errors import DependencyUnavailable
-from app.core.security import create_a2a_agent_jwt
+from app.core.security import create_a2a_agent_jwt, create_github_install_state
+from app.infrastructure.providers import temporal as temporal_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.models.agent_token import AgentToken
 from app.models.circular import CircularStatus, RegulatoryCircular
@@ -32,7 +33,11 @@ from app.models.mcp import (
 )
 from app.services import mcp_service
 from app.workflows import activities as workflow_activities
-from app.workflows.contracts import UpdateCircularStatusInput, UrlIngestionWorkflowInput
+from app.workflows.contracts import (
+    RepoErrorDetail,
+    UpdateCircularStatusInput,
+    UrlIngestionWorkflowInput,
+)
 from app.workflows.url_ingestion_workflow import CircularUrlIngestionWorkflow
 from tests import conftest as test_conftest
 
@@ -1596,3 +1601,143 @@ async def test_a2a_default_version_header(client: AsyncClient) -> None:
     assert bad_resp.status_code == 200
     bad_body = bad_resp.json()
     assert bad_body["error"]["code"] == -32009
+
+
+async def test_a2a_list_circulars_and_retry_surface_errors_and_live_stage(
+    client: AsyncClient,
+    mock_s3: dict[str, AsyncMock],
+    mock_github: dict[str, AsyncMock],
+    mock_temporal: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies A2A list-circulars and retry-circular expose circular/repo errors and live stage."""
+    del mock_s3, mock_github, mock_temporal
+    monkeypatch.setattr(
+        workflow_activities,
+        "async_session_factory",
+        test_conftest.test_async_session_factory,
+    )
+
+    headers = {
+        "Authorization": "Bearer mock-token-a2a_err_user|org_a2a_err|org:admin",
+        "A2A-Version": "1.0",
+    }
+    session_resp = await client.post("/v1/auth/session", headers=headers)
+    assert session_resp.status_code == 200
+
+    state = create_github_install_state("org_a2a_err", "a2a_err_user")
+    inst_resp = await client.post(
+        "/v1/github/installations/callback",
+        headers=headers,
+        json={"github_installation_id": 987654, "state": state},
+    )
+    assert inst_resp.status_code == 200
+    repos_resp = await client.get("/v1/github/repositories", headers=headers)
+    repo_id = str(repos_resp.json()[0]["id"])
+
+    upload_resp = await client.post(
+        "/v1/files/upload-url",
+        headers=headers,
+        json={
+            "filename": "a2a-err.pdf",
+            "mime_type": "application/pdf",
+            "scope": "circulars",
+        },
+    )
+    file_id = str(upload_resp.json()["file_id"])
+
+    create_resp = await client.post(
+        f"{API}/circulars",
+        headers=headers,
+        json={
+            "title": "A2A Error Propagation Circular",
+            "file_id": file_id,
+            "repository_ids": [repo_id],
+        },
+    )
+    assert create_resp.status_code == 201
+    circular_id = str(create_resp.json()["id"])
+
+    # Active circular lookup via A2A includes live_stage and live_stage_detail
+    monkeypatch.setattr(
+        temporal_provider,
+        "describe_circular_live_stage",
+        AsyncMock(return_value=("running_coding_agent", "attempt=2")),
+    )
+    live_a2a = await client.post(
+        "/a2a",
+        headers=headers,
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "list-circulars", "circular_id": circular_id}}]
+        ),
+    )
+    assert live_a2a.status_code == 200
+    live_body = live_a2a.json()
+    live_data = _extract_artifact_data(live_body)["circular"]
+    assert live_data["live_stage"] == "running_coding_agent"
+    assert live_data["live_stage_detail"] == "attempt=2"
+
+    # Persist failure on circular and repo
+    await workflow_activities.update_circular_status(
+        UpdateCircularStatusInput(
+            circular_id=circular_id,
+            status="failed",
+            error_code="verification_failed",
+            error_message="Automated changes failed verification checks on global-finbank/transaction-rules.",
+            repo_errors=[
+                RepoErrorDetail(
+                    repository_id=repo_id,
+                    error_code="verification_failed",
+                    error_message="Automated verification checks failed for global-finbank/transaction-rules.",
+                )
+            ],
+        )
+    )
+
+    detail_a2a = await client.post(
+        "/a2a",
+        headers=headers,
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "list-circulars", "circular_id": circular_id}}]
+        ),
+    )
+    detail_body = detail_a2a.json()
+    detail_data = _extract_artifact_data(detail_body)["circular"]
+    assert detail_data["status"] == "failed"
+    assert detail_data["error_code"] == "verification_failed"
+    assert (
+        detail_data["error_message"]
+        == "Automated changes failed verification checks on global-finbank/transaction-rules."
+    )
+    assert detail_data["repositories"][0]["status"] == "failed"
+    assert detail_data["repositories"][0]["error_code"] == "verification_failed"
+    assert (
+        detail_data["repositories"][0]["error_message"]
+        == "Automated verification checks failed for global-finbank/transaction-rules."
+    )
+
+    # List endpoint via A2A also includes error fields
+    list_a2a = await client.post(
+        "/a2a",
+        headers=headers,
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "list-circulars", "status": "failed"}}]
+        ),
+    )
+    list_data = _extract_artifact_data(list_a2a.json())
+    assert list_data["count"] == 1
+    assert list_data["circulars"][0]["error_code"] == "verification_failed"
+
+    # Retry via A2A clears circular & repo errors
+    retry_a2a = await client.post(
+        "/a2a",
+        headers=headers,
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "retry-circular", "circular_id": circular_id}}]
+        ),
+    )
+    retry_data = _extract_artifact_data(retry_a2a.json())["circular"]
+    assert retry_data["status"] == "queued"
+    assert retry_data["error_code"] is None
+    assert retry_data["error_message"] is None
+    assert retry_data["repositories"][0]["error_code"] is None

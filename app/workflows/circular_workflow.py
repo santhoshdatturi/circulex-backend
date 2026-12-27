@@ -5,7 +5,6 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import (
     ActivityError,
-    ApplicationError,
     CancelledError,
     is_cancelled_exception,
 )
@@ -20,6 +19,7 @@ with workflow.unsafe.imports_passed_through():
         PrReviewFeedbackSignal,
         PullRequestResult,
         RecordCircularPullRequestsInput,
+        RepoErrorDetail,
         RepoPrState,
         RepoPrStatus,
         RunCompliancePipelineInput,
@@ -27,6 +27,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateCircularStatusInput,
         derive_circular_status_from_prs,
     )
+    from app.workflows.failure_mapper import map_workflow_failure
 
 
 def _resolve_repo_full_name(
@@ -61,6 +62,7 @@ class CircularImplementationWorkflow:
         self._repo_prs: dict[str, RepoPrState] = {}
         self._terminate_requested: bool = False
         self._sandbox_stopped: bool = False
+        self._has_feedback_error: bool = False
 
     @workflow.signal
     def pr_review_feedback(self, signal: PrReviewFeedbackSignal) -> None:
@@ -148,14 +150,24 @@ class CircularImplementationWorkflow:
         status: str,
         retry_policy: RetryPolicy,
         *,
+        error_code: str | None = None,
         error_message: str | None = None,
+        raw_error: str | None = None,
+        clear_error: bool = False,
+        repo_errors: list[RepoErrorDetail] | None = None,
+        clear_repo_errors: bool = False,
     ) -> None:
         await workflow.execute_activity(
             "update_circular_status",
             UpdateCircularStatusInput(
                 circular_id=circular_id,
                 status=status,
+                error_code=error_code,
                 error_message=error_message,
+                raw_error=raw_error,
+                clear_error=clear_error,
+                repo_errors=repo_errors or [],
+                clear_repo_errors=clear_repo_errors,
             ),
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=retry_policy,
@@ -282,9 +294,19 @@ class CircularImplementationWorkflow:
         while not self._all_prs_closed() and not self._terminate_requested:
             derived_status = derive_circular_status_from_prs(self._pr_statuses())
             if derived_status != current_db_status:
-                await self._update_status(
-                    payload.circular_id, derived_status, retry_policy
+                clear_existing = self._has_feedback_error and derived_status in (
+                    "merged",
+                    "closed",
                 )
+                await self._update_status(
+                    payload.circular_id,
+                    derived_status,
+                    retry_policy,
+                    clear_error=clear_existing,
+                    clear_repo_errors=clear_existing,
+                )
+                if clear_existing:
+                    self._has_feedback_error = False
                 current_db_status = derived_status
 
             feedback = self._pop_open_feedback()
@@ -319,23 +341,77 @@ class CircularImplementationWorkflow:
             tracked = self._get_open_pr(feedback)
             if tracked is None:
                 continue
+
             branch_name = tracked.branch_name.strip()
             if not branch_name:
-                raise ApplicationError(
-                    f"Missing branch_name for open PR {tracked.repository_full_name}#{tracked.pr_number}.",
-                    non_retryable=True,
+                safe_msg = (
+                    f"Could not apply PR review feedback on {tracked.repository_full_name}: "
+                    "pull request branch metadata is unavailable."
                 )
+                self._has_feedback_error = True
+                await self._update_status(
+                    payload.circular_id,
+                    current_db_status,
+                    retry_policy,
+                    error_code="pr_feedback_failed",
+                    error_message=safe_msg,
+                    raw_error=(
+                        f"Missing branch_name for open PR "
+                        f"{tracked.repository_full_name}#{tracked.pr_number}."
+                    ),
+                    repo_errors=[
+                        RepoErrorDetail(
+                            repository_id=tracked.repository_id,
+                            error_code="pr_feedback_failed",
+                            error_message=safe_msg,
+                        )
+                    ],
+                )
+                continue
 
-            if self._sandbox_stopped:
-                await self._start_sandbox(
-                    instance_id, payload.circular_id, retry_policy
-                )
-                if self._all_prs_closed() or self._terminate_requested:
-                    break
-                if not self._is_feedback_for_open_pr(feedback):
+            try:
+                if self._sandbox_stopped:
+                    await self._start_sandbox(
+                        instance_id, payload.circular_id, retry_policy
+                    )
+                    if self._all_prs_closed() or self._terminate_requested:
+                        break
+                    if not self._is_feedback_for_open_pr(feedback):
+                        continue
+
+                await self._run_pr_feedback_activity(payload, feedback, branch_name)
+                if self._has_feedback_error:
+                    await self._update_status(
+                        payload.circular_id,
+                        current_db_status,
+                        retry_policy,
+                        clear_error=True,
+                        clear_repo_errors=True,
+                    )
+                    self._has_feedback_error = False
+            except Exception as exc:
+                if is_cancelled_exception(exc) and (
+                    self._all_prs_closed()
+                    or self._terminate_requested
+                    or not self._is_feedback_for_open_pr(feedback)
+                ):
                     continue
-
-            await self._run_pr_feedback_activity(payload, feedback, branch_name)
+                mapped = map_workflow_failure(
+                    exc,
+                    repositories=payload.repositories,
+                    fallback_code="pr_feedback_failed",
+                    target_repo=feedback.repository_full_name,
+                )
+                self._has_feedback_error = True
+                await self._update_status(
+                    payload.circular_id,
+                    current_db_status,
+                    retry_policy,
+                    error_code=mapped.error_code,
+                    error_message=mapped.safe_message,
+                    raw_error=mapped.raw_detail,
+                    repo_errors=mapped.repo_errors,
+                )
 
         return derive_circular_status_from_prs(self._pr_statuses(), timed_out=timed_out)
 
@@ -348,10 +424,19 @@ class CircularImplementationWorkflow:
         )
         sandbox_info: ProvisionSandboxResult | None = None
         final_status = "failed"
+        error_code: str | None = None
         error_message: str | None = None
+        raw_error: str | None = None
+        repo_errors: list[RepoErrorDetail] = []
 
         try:
-            await self._update_status(payload.circular_id, "processing", default_retry)
+            await self._update_status(
+                payload.circular_id,
+                "processing",
+                default_retry,
+                clear_error=True,
+                clear_repo_errors=True,
+            )
 
             provisioned: ProvisionSandboxResult = await workflow.execute_activity(
                 "provision_sandbox_ec2",
@@ -411,7 +496,13 @@ class CircularImplementationWorkflow:
                 )
 
             next_status = "pr_open" if pr_results else "awaiting_review"
-            await self._update_status(payload.circular_id, next_status, default_retry)
+            await self._update_status(
+                payload.circular_id,
+                next_status,
+                default_retry,
+                clear_error=True,
+                clear_repo_errors=True,
+            )
 
             # If no PRs were opened (e.g. DB parameter proposals only),
             # skip the GitHub PR review wait.
@@ -428,15 +519,50 @@ class CircularImplementationWorkflow:
             return final_status
 
         except Exception as exc:
-            error_message = str(exc)
+            mapped = map_workflow_failure(
+                exc,
+                repositories=payload.repositories,
+                fallback_code="processing_failed",
+            )
+            error_code = mapped.error_code
+            error_message = mapped.safe_message
+            raw_error = mapped.raw_detail
+            repo_errors = mapped.repo_errors
+            if mapped.opened_prs:
+                try:
+                    await workflow.execute_activity(
+                        "record_circular_pull_requests",
+                        RecordCircularPullRequestsInput(
+                            circular_id=payload.circular_id,
+                            pull_requests=mapped.opened_prs,
+                        ),
+                        start_to_close_timeout=timedelta(seconds=30),
+                        retry_policy=default_retry,
+                    )
+                except Exception:
+                    workflow.logger.warning(
+                        "Failed recording partial PRs after failure for circular_id=%s",
+                        payload.circular_id,
+                        exc_info=True,
+                    )
             raise
         finally:
             try:
+                clear_terminal = (
+                    final_status
+                    in ("merged", "closed", "awaiting_review", "timed_out")
+                    and error_message is None
+                )
                 await self._update_status(
                     payload.circular_id,
                     final_status,
                     default_retry,
+                    error_code=error_code,
                     error_message=error_message,
+                    raw_error=raw_error,
+                    clear_error=clear_terminal,
+                    repo_errors=repo_errors,
+                    clear_repo_errors=clear_terminal,
                 )
             finally:
                 if sandbox_info is not None:

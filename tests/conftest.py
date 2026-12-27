@@ -1,5 +1,6 @@
 import os
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -169,6 +170,11 @@ def mock_temporal(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     fake_handle = MagicMock()
     fake_handle.signal = AsyncMock(return_value=None)
     fake_handle.cancel = AsyncMock(return_value=None)
+    fake_handle.describe = AsyncMock(
+        return_value=SimpleNamespace(
+            raw_description=SimpleNamespace(pending_activities=[])
+        )
+    )
 
     fake_client = MagicMock()
     fake_client.start_workflow = AsyncMock(return_value=None)

@@ -8,6 +8,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateCircularStatusInput,
         UrlIngestionWorkflowInput,
     )
+    from app.workflows.failure_mapper import map_workflow_failure
 
 
 @workflow.defn(name="CircularUrlIngestionWorkflow")
@@ -34,12 +35,15 @@ class CircularUrlIngestionWorkflow:
             )
             return "queued"
         except Exception as exc:
+            mapped = map_workflow_failure(exc, fallback_code="url_ingestion_failed")
             await workflow.execute_activity(
                 "update_circular_status",
                 UpdateCircularStatusInput(
                     circular_id=payload.circular_id,
                     status="failed",
-                    error_message=str(exc),
+                    error_code=mapped.error_code,
+                    error_message=mapped.safe_message,
+                    raw_error=mapped.raw_detail,
                 ),
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),

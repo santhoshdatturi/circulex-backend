@@ -60,6 +60,9 @@ class RegulatoryCircular(SQLModel, table=True):
     status: CircularStatus = Field(
         default=CircularStatus.UPLOADED, index=True, nullable=False
     )
+    error_code: Optional[str] = Field(default=None, max_length=64)
+    error_message: Optional[str] = Field(default=None, max_length=500)
+    failed_at: Optional[datetime] = Field(default=None, nullable=True)
     temporal_workflow_id: Optional[str] = Field(default=None, index=True, nullable=True)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
@@ -106,6 +109,8 @@ class CircularRepository(SQLModel, table=True):
     status: CircularRepositoryStatus = Field(
         default=CircularRepositoryStatus.PENDING, index=True, nullable=False
     )
+    error_code: Optional[str] = Field(default=None, max_length=64)
+    error_message: Optional[str] = Field(default=None, max_length=500)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
@@ -131,6 +136,8 @@ class CircularRepositoryRead(BaseModel):
     pr_number: Optional[int] = None
     pr_url: Optional[str] = None
     status: CircularRepositoryStatus
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -183,6 +190,11 @@ class CircularRead(BaseModel):
     file: Optional[StoredFile] = None
     source_url: Optional[str] = None
     status: CircularStatus
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    failed_at: Optional[datetime] = None
+    live_stage: Optional[str] = None
+    live_stage_detail: Optional[str] = None
     temporal_workflow_id: Optional[str] = None
     repositories: List[CircularRepositoryRead] = PydanticField(default_factory=list)
     created_at: datetime

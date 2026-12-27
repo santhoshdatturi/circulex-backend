@@ -126,10 +126,22 @@ class ApplyPrFeedbackInput:
 
 
 @dataclass
+class RepoErrorDetail:
+    repository_id: str
+    error_code: str
+    error_message: str
+
+
+@dataclass
 class UpdateCircularStatusInput:
     circular_id: str
     status: str
+    error_code: str | None = None
     error_message: str | None = None
+    raw_error: str | None = None
+    clear_error: bool = False
+    repo_errors: list[RepoErrorDetail] = field(default_factory=list)
+    clear_repo_errors: bool = False
 
 
 @dataclass

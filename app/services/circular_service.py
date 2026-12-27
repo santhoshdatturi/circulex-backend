@@ -23,6 +23,7 @@ from app.infrastructure.providers import temporal as temporal_provider
 from app.infrastructure.storage.enums import StorageScope
 from app.models.circular import (
     CircularCreate,
+    CircularRead,
     CircularRepository,
     CircularRepositoryStatus,
     CircularStatus,
@@ -131,6 +132,27 @@ async def get_circular(
     if circular is None:
         raise CircularNotFound(str(circular_id))
     return circular
+
+
+async def get_circular_read(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> CircularRead:
+    """Loads a team-scoped circular and enriches active executions with Temporal live stage."""
+    circular = await get_circular(db, circular_id=circular_id, team_id=team_id)
+    result = CircularRead.model_validate(circular)
+    if (
+        circular.temporal_workflow_id
+        and circular.status in _ACTIVE_CIRCULAR_STATUSES
+    ):
+        stage, detail = await temporal_provider.describe_circular_live_stage(
+            circular.temporal_workflow_id
+        )
+        result.live_stage = stage
+        result.live_stage_detail = detail
+    return result
 
 
 async def _activate_uploaded_file(
@@ -356,14 +378,22 @@ async def retry_circular(
 
     target_repo_ids = [link.repository_id for link in circular.repositories]
     now = datetime.now(UTC)
+    circular.error_code = None
+    circular.error_message = None
+    circular.failed_at = None
+    circular.updated_at = now
+    db.add(circular)
+
     for link in circular.repositories:
         if link.status in (
             CircularRepositoryStatus.FAILED,
             CircularRepositoryStatus.IN_PROGRESS,
         ):
             link.status = CircularRepositoryStatus.PENDING
-            link.updated_at = now
-            db.add(link)
+        link.error_code = None
+        link.error_message = None
+        link.updated_at = now
+        db.add(link)
 
     if circular.file is not None:
         s3_object_key = f"{StorageScope.CIRCULAR.value}/{circular.file.object_key}"

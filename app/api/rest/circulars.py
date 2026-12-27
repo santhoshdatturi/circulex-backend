@@ -81,12 +81,11 @@ async def get_circular(
     team_id: Annotated[str, Depends(get_current_team_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> CircularRead:
-    circular = await circular_service.get_circular(
+    return await circular_service.get_circular_read(
         db,
         circular_id=circular_id,
         team_id=team_id,
     )
-    return CircularRead.model_validate(circular)
 
 
 @router.patch("/{circular_id}", response_model=CircularRead)

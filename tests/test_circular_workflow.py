@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from temporalio import activity
 from temporalio.client import WorkflowFailureError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -32,6 +33,8 @@ from app.workflows.contracts import (
 class _WorkflowHarness:
     events: list[str] = field(default_factory=list)
     status_updates: list[str] = field(default_factory=list)
+    status_payloads: list[UpdateCircularStatusInput] = field(default_factory=list)
+    recorded_prs: list[PullRequestResult] = field(default_factory=list)
     pipeline_inputs: list[RunCompliancePipelineInput] = field(default_factory=list)
     applied_feedback: list[ApplyPrFeedbackInput] = field(default_factory=list)
     feedback_attempts: int = 0
@@ -70,6 +73,7 @@ async def _run_with_workers(
     async def mock_update_circular_status(payload: UpdateCircularStatusInput) -> None:
         harness.events.append(f"status:{payload.status}")
         harness.status_updates.append(payload.status)
+        harness.status_payloads.append(payload)
 
     @activity.defn(name="provision_sandbox_ec2")
     async def mock_provision_sandbox_ec2(
@@ -104,6 +108,7 @@ async def _run_with_workers(
         payload: RecordCircularPullRequestsInput,
     ) -> None:
         harness.events.append("record_prs")
+        harness.recorded_prs.extend(payload.pull_requests)
 
     @activity.defn(name="stop_sandbox_ec2")
     async def mock_stop_sandbox_ec2(instance_id: str, circular_id: str) -> None:
@@ -446,12 +451,44 @@ async def test_workflow_apply_pr_feedback_respects_retry_limit() -> None:
                 body="Make the tests more robust",
             ),
         )
-        with pytest.raises(WorkflowFailureError):
-            await handle.result()
 
+        async def _feedback_error_recorded() -> bool:
+            return any(
+                p.error_code == "pr_feedback_failed" for p in harness.status_payloads
+            )
+
+        await _wait_until(_feedback_error_recorded)
         assert harness.feedback_attempts == 2
+        assert harness.terminate_calls == 0
+        error_payload = next(
+            p for p in harness.status_payloads if p.error_code == "pr_feedback_failed"
+        )
+        assert error_payload.status == "pr_open"
+        assert error_payload.error_message is not None
+        assert "org/repo-a" in error_payload.error_message
+        assert len(error_payload.repo_errors) == 1
+        assert (
+            error_payload.repo_errors[0].repository_id
+            == "11111111-1111-1111-1111-111111111111"
+        )
+
+        # Open PRs remain active and can still be merged to complete the workflow cleanly
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-a", pr_number=10, merged=True
+            ),
+        )
+        await handle.signal(
+            CircularImplementationWorkflow.pr_closed,
+            PrClosedSignal(
+                repository_full_name="org/repo-b", pr_number=20, merged=True
+            ),
+        )
+        assert await handle.result() == "merged"
         assert harness.terminate_calls == 1
-        assert harness.status_updates[-1] == "failed"
+        assert harness.status_updates[-1] == "merged"
+        assert harness.status_payloads[-1].clear_error is True
 
 
 async def test_workflow_cancels_in_flight_apply_pr_feedback_when_pr_closes() -> None:
@@ -606,7 +643,73 @@ async def test_workflow_feedback_fails_fast_without_starting_ec2_on_empty_branch
                 body="Fix limit",
             ),
         )
-        with pytest.raises(WorkflowFailureError):
-            await handle.result()
+
+        async def _branch_error_recorded() -> bool:
+            return any(
+                p.error_code == "pr_feedback_failed" for p in harness.status_payloads
+            )
+
+        await _wait_until(_branch_error_recorded)
         assert harness.events.count("start_ec2") == 0
         assert harness.applied_feedback == []
+        error_payload = next(
+            p for p in harness.status_payloads if p.error_code == "pr_feedback_failed"
+        )
+        assert error_payload.status == "pr_open"
+        assert "branch metadata is unavailable" in (error_payload.error_message or "")
+
+        await handle.signal(CircularImplementationWorkflow.terminate_sandbox)
+        assert await handle.result() == "pr_open"
+
+
+async def test_workflow_pipeline_failure_records_partial_prs_and_repo_errors() -> None:
+    wf_input, _ = _two_repo_workflow_input(circular_id="circ-partial-fail")
+    pipeline_err = ApplicationError(
+        "git push failed on org/repo-b",
+        {
+            "error_code": "git_push_failed",
+            "safe_message": "Failed to push compliance branch to org/repo-b.",
+            "opened_prs": [
+                {
+                    "repository_id": "11111111-1111-1111-1111-111111111111",
+                    "branch_name": "circulex/rbi-limit-update-a1b2c3d4",
+                    "pr_number": 10,
+                    "pr_url": "https://github.com/org/repo-a/pull/10",
+                }
+            ],
+            "failed_repos": [
+                {
+                    "repository_id": "22222222-2222-2222-2222-222222222222",
+                    "full_name": "org/repo-b",
+                    "error_code": "git_push_failed",
+                    "error_message": "Failed to push compliance branch to org/repo-b.",
+                }
+            ],
+        },
+        type="git_push_failed",
+        non_retryable=True,
+    )
+    async with _run_with_workers(
+        wf_input,
+        [],
+        workflow_id="wf-partial-fail",
+        pipeline_error=pipeline_err,
+        wait_for_stop=False,
+    ) as (_env, handle, harness):
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+
+    assert len(harness.recorded_prs) == 1
+    assert harness.recorded_prs[0].pr_number == 10
+    failed_payload = harness.status_payloads[-1]
+    assert failed_payload.status == "failed"
+    assert failed_payload.error_code == "git_push_failed"
+    assert (
+        failed_payload.error_message
+        == "Failed to push compliance branch to org/repo-b."
+    )
+    assert len(failed_payload.repo_errors) == 1
+    assert (
+        failed_payload.repo_errors[0].repository_id
+        == "22222222-2222-2222-2222-222222222222"
+    )
