@@ -10,7 +10,7 @@ from sqlmodel import col, select
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from app.core.errors import ExternalServiceFailed, ValidationFailed
+from app.core.errors import ErrorCode, ExternalServiceFailed, ValidationFailed
 from app.core.pricing import ensure_pricing_fresh, get_ebs_hourly_rate
 from app.infrastructure.database import async_session_factory
 from app.infrastructure.providers import ec2 as ec2_provider
@@ -264,6 +264,12 @@ async def terminate_sandbox_ec2(instance_id: str, circular_id: str) -> None:
     )
 
 
+_URL_VALIDATION_ERROR_CODES: dict[ErrorCode, str] = {
+    ErrorCode.URL_ACCESS_BLOCKED: ErrorCode.URL_ACCESS_BLOCKED.value,
+    ErrorCode.URL_UNSUPPORTED_FORMAT: ErrorCode.URL_UNSUPPORTED_FORMAT.value,
+}
+
+
 @activity.defn(name="ingest_circular_url_and_start_sandbox")
 async def ingest_circular_url_and_start_sandbox(
     payload: UrlIngestionWorkflowInput,
@@ -304,15 +310,13 @@ async def ingest_circular_url_and_start_sandbox(
                 fetched = await url_ingestion_service.fetch_circular_from_url(
                     payload.source_url
                 )
-            except ValidationFailed as exc:
-                lower_msg = exc.safe_message.lower()
-                err_code = (
-                    "url_unsupported_format"
-                    if "unsupported" in lower_msg
-                    or "readable circular content" in lower_msg
-                    or "enough content" in lower_msg
-                    else "url_invalid"
-                )
+            except (ValidationFailed, ExternalServiceFailed) as exc:
+                if isinstance(exc, ExternalServiceFailed):
+                    err_code = "url_unreachable"
+                    non_retryable = exc.context.get("retryable", True) is False
+                else:
+                    err_code = _URL_VALIDATION_ERROR_CODES.get(exc.code, "url_invalid")
+                    non_retryable = True
                 raise ApplicationError(
                     exc.safe_message,
                     {
@@ -320,17 +324,7 @@ async def ingest_circular_url_and_start_sandbox(
                         "safe_message": exc.safe_message,
                     },
                     type=err_code,
-                    non_retryable=True,
-                ) from exc
-            except ExternalServiceFailed as exc:
-                raise ApplicationError(
-                    exc.safe_message,
-                    {
-                        "error_code": "url_unreachable",
-                        "safe_message": exc.safe_message,
-                    },
-                    type="url_unreachable",
-                    non_retryable=False,
+                    non_retryable=non_retryable,
                 ) from exc
 
             stored_file = await storage_service.create_uploaded_file_from_bytes(
@@ -408,7 +402,9 @@ async def update_circular_status(payload: UpdateCircularStatusInput) -> None:
             )
 
         if payload.repo_errors:
-            repo_uuids = [UUID(repo_err.repository_id) for repo_err in payload.repo_errors]
+            repo_uuids = [
+                UUID(repo_err.repository_id) for repo_err in payload.repo_errors
+            ]
             links_by_repo_id = {
                 link.repository_id: link
                 for link in (

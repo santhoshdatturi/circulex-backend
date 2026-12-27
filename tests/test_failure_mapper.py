@@ -120,6 +120,20 @@ def test_failure_mapper_suppresses_raw_errors_and_maps_timeouts() -> None:
     assert mapped_fb.repo_errors[0].repository_id == "11111111-1111-1111-1111-111111111111"
     assert mapped_fb.repo_errors[0].error_message == "Checks failed for org/core-rules."
 
+    blocked_err = _make_activity_error(
+        activity_type="ingest_circular_url_and_start_sandbox",
+        cause=ApplicationError(
+            "The source website blocked automated access to this URL.",
+            type="url_access_blocked",
+            non_retryable=True,
+        ),
+    )
+    mapped_blocked = map_workflow_failure(
+        blocked_err, fallback_code="url_ingestion_failed"
+    )
+    assert mapped_blocked.error_code == "url_access_blocked"
+    assert "blocked automated access" in mapped_blocked.safe_message
+
 
 async def test_describe_circular_live_stage_decodes_heartbeat(
     monkeypatch: pytest.MonkeyPatch,

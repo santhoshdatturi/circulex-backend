@@ -26,6 +26,7 @@ _SAFE_URL_APPLICATION_TYPES = frozenset(
         "ValidationFailed",
         "url_invalid",
         "url_unreachable",
+        "url_access_blocked",
         "url_unsupported_format",
         "url_empty_content",
         "url_ingestion_failed",
@@ -35,6 +36,10 @@ _SAFE_URL_APPLICATION_TYPES = frozenset(
 _DEFAULT_MESSAGES: dict[str, str] = {
     "url_invalid": "Invalid or disallowed public URL. Provide an external HTTPS URL.",
     "url_unreachable": "Could not reach or download the circular from the provided URL.",
+    "url_access_blocked": (
+        "The source website blocked automated access to this URL. "
+        "Download the circular manually and upload the file directly."
+    ),
     "url_unsupported_format": "Unsupported document format at the provided URL.",
     "url_empty_content": "The provided URL did not contain readable circular text.",
     "url_ingestion_failed": "Could not fetch or process the circular from the provided URL.",

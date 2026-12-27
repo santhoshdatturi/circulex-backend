@@ -33,6 +33,8 @@ class ErrorCode(StrEnum):
     WORKFLOW_UNAVAILABLE = "workflow_unavailable"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
+    URL_ACCESS_BLOCKED = "url_access_blocked"
+    URL_UNSUPPORTED_FORMAT = "url_unsupported_format"
     STORAGE_UNAVAILABLE = "storage_unavailable"
     STORAGE_OPERATION_FAILED = "storage_operation_failed"
     INTERNAL_OPERATION_FAILED = "internal_operation_failed"
@@ -107,6 +109,23 @@ class ValidationFailed(AppError):
         context: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, context=context)
+
+
+class UrlAccessBlocked(ValidationFailed):
+    def __init__(
+        self,
+        message: str = (
+            "The source website blocked automated access to this URL. "
+            "Download the circular manually and upload the file directly."
+        ),
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=ErrorCode.URL_ACCESS_BLOCKED,
+            context=context,
+        )
 
 
 class ConflictError(AppError):
