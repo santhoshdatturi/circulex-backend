@@ -12,7 +12,7 @@ FastAPI backend for the Circulex regulatory compliance platform—handling multi
 
 ## Prerequisites
 
-- Python `>= 3.12` and [uv](https://docs.astral.sh/uv/)
+- Python `>= 3.12` and [uv](https://docs.astral.sh/uv/)        
 - PostgreSQL database (e.g., Neon)
 - AWS S3 (or S3-compatible bucket) with IAM permissions for `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` (plus `s3:ListBucket` on the bucket)
 - Clerk project (Organizations enabled with roles `org:admin`, `org:analyst`, `org:reviewer`)
