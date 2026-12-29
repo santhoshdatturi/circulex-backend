@@ -37,6 +37,7 @@ from app.models.github import ConnectedRepository
 from app.models.mcp import McpServer
 from app.services import (
     auth_service,
+    compliance_report_service,
     sandbox_service,
     storage_service,
     url_ingestion_service,
@@ -143,9 +144,17 @@ async def get_circular_read(
     circular_id: UUID,
     team_id: str,
 ) -> CircularRead:
-    """Loads a team-scoped circular and enriches active executions with Temporal live stage."""
+    """Loads a team-scoped circular and enriches it with live stage and artifact readiness."""
     circular = await get_circular(db, circular_id=circular_id, team_id=team_id)
     result = CircularRead.model_validate(circular)
+    report_available, implementation_spec_available = (
+        await compliance_report_service.get_artifact_availability(
+            team_id=team_id,
+            circular_id=circular.id,
+        )
+    )
+    result.report_available = report_available
+    result.implementation_spec_available = implementation_spec_available
     if (
         circular.temporal_workflow_id
         and circular.status in _ACTIVE_CIRCULAR_STATUSES

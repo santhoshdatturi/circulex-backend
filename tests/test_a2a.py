@@ -34,6 +34,8 @@ from app.models.mcp import (
 from app.services import mcp_service
 from app.workflows import activities as workflow_activities
 from app.workflows.contracts import (
+    PullRequestResult,
+    RecordCircularPullRequestsInput,
     RepoErrorDetail,
     UpdateCircularStatusInput,
     UrlIngestionWorkflowInput,
@@ -89,7 +91,11 @@ async def test_agent_card_discovery_and_single_agent_skills(
     card_json = resp.json()
     assert card_json["name"] == "Circulex Compliance Orchestrator"
     assert card_json["capabilities"]["streaming"] is True
-    skill_ids = {skill["id"] for skill in card_json["skills"]}
+    skill_ids_list = [skill["id"] for skill in card_json["skills"]]
+    assert skill_ids_list.index("get-implementation-spec") < skill_ids_list.index(
+        "get-compliance-report"
+    )
+    skill_ids = set(skill_ids_list)
     assert skill_ids == {
         "capabilities",
         "request-upload-url",
@@ -97,6 +103,7 @@ async def test_agent_card_discovery_and_single_agent_skills(
         "submit-circular",
         "retry-circular",
         "get-compliance-report",
+        "get-implementation-spec",
         "manage-parameter-proposal",
         "list-connected-resources",
         "get-circular-usage",
@@ -125,7 +132,7 @@ async def test_agent_card_discovery_and_single_agent_skills(
     resolved_card = await resolver.get_agent_card()
     assert resolved_card.name == "Circulex Compliance Orchestrator"
     assert resolved_card.capabilities.streaming is True
-    assert len(resolved_card.skills) == 14
+    assert len(resolved_card.skills) == 15
 
     # Legacy v0.3 /.well-known/agent.json alias is also discoverable
     legacy_resp = await client.get("/.well-known/agent.json")
@@ -158,7 +165,7 @@ async def test_a2a_capabilities_public_v1_and_v03_compat(
     task = v1_body["result"]["task"]
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
     data = _extract_artifact_data(v1_body)
-    assert len(data["skills"]) == 14
+    assert len(data["skills"]) == 15
 
     # A2A v0.3 JSON-RPC message/send compatibility (empty text defaults to capabilities)
     v03_resp = await client.post(
@@ -223,7 +230,7 @@ async def test_a2a_streaming_jsonrpc_and_rest(
             .get("data", {})
             .get("skills", [])
         )
-        == 14
+        == 15
         for r in rpc_results
     )
     assert any(
@@ -662,6 +669,39 @@ async def test_a2a_end_to_end_skills_and_rbac(
 
     monkeypatch.setattr(storage_ops, "download", fake_download)
     monkeypatch.setattr(storage_ops, "upload", fake_upload)
+    monkeypatch.setattr(
+        workflow_activities,
+        "async_session_factory",
+        test_conftest.test_async_session_factory,
+    )
+
+    await workflow_activities.record_circular_pull_requests(
+        RecordCircularPullRequestsInput(
+            circular_id=circular_id,
+            pull_requests=[
+                PullRequestResult(
+                    repository_id=repo_ids[0],
+                    branch_name="circulex/rbi-digital-lending",
+                    pr_number=42,
+                    pr_url="https://github.com/global-finbank/transaction-rules/pull/42",
+                )
+            ],
+        )
+    )
+
+    detail_with_pr_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[{"data": {"skill": "list-circulars", "circular_id": circular_id}}]
+        ),
+    )
+    assert detail_with_pr_resp.status_code == 200
+    detail_with_pr_data = _extract_artifact_data(detail_with_pr_resp.json())
+    assert (
+        detail_with_pr_data["circular"]["repositories"][0]["pr_url"]
+        == "https://github.com/global-finbank/transaction-rules/pull/42"
+    )
 
     report_resp = await client.post(
         "/a2a",
@@ -680,6 +720,53 @@ async def test_a2a_end_to_end_skills_and_rbac(
     assert report_resp.status_code == 200
     report_data = _extract_artifact_data(report_resp.json())
     assert report_data["report"]["parameter_proposals"][0]["proposal_id"] == "prop-1"
+    assert (
+        report_data["report"]["pull_requests"][0]["pr_url"]
+        == "https://github.com/global-finbank/transaction-rules/pull/42"
+    )
+    assert (
+        report_data["report"]["pull_requests"][0]["repository_full_name"]
+        == "global-finbank/transaction-rules"
+    )
+
+    missing_spec_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "get-implementation-spec",
+                        "circular_id": circular_id,
+                    }
+                }
+            ]
+        ),
+    )
+    assert missing_spec_resp.status_code == 200
+    missing_spec_data = _extract_artifact_data(missing_spec_resp.json())
+    assert missing_spec_data["implementation_spec"] == ""
+
+    stored_objects[f"org_team_a/{circular_id}/implementation_spec.md"] = (
+        "# Regulatory Compliance Implementation Task\n\n- **4.2**: Update KYC limit\n"
+    ).encode("utf-8")
+    spec_resp = await client.post(
+        "/a2a",
+        headers={**analyst_headers, "A2A-Version": "1.0"},
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "get-implementation-spec",
+                        "circular_id": circular_id,
+                    }
+                }
+            ]
+        ),
+    )
+    assert spec_resp.status_code == 200
+    spec_data = _extract_artifact_data(spec_resp.json())
+    assert "Update KYC limit" in spec_data["implementation_spec"]
 
     # Maker submit (analyst) -> Checker approve (reviewer)
     maker_resp = await client.post(
@@ -1740,11 +1827,18 @@ async def test_a2a_list_circulars_and_retry_surface_errors_and_live_stage(
     assert create_resp.status_code == 201
     circular_id = str(create_resp.json()["id"])
 
-    # Active circular lookup via A2A includes live_stage and live_stage_detail
+    # Active circular lookup via A2A includes live_stage, live_stage_detail, and readiness flags
     monkeypatch.setattr(
         temporal_provider,
         "describe_circular_live_stage",
         AsyncMock(return_value=("running_coding_agent", "attempt=2")),
+    )
+    monkeypatch.setattr(
+        storage_ops,
+        "exists",
+        AsyncMock(
+            side_effect=lambda key, _scope: key.endswith("/implementation_spec.md")
+        ),
     )
     live_a2a = await client.post(
         "/a2a",
@@ -1758,6 +1852,8 @@ async def test_a2a_list_circulars_and_retry_surface_errors_and_live_stage(
     live_data = _extract_artifact_data(live_body)["circular"]
     assert live_data["live_stage"] == "running_coding_agent"
     assert live_data["live_stage_detail"] == "attempt=2"
+    assert live_data["report_available"] is False
+    assert live_data["implementation_spec_available"] is True
 
     # Persist failure on circular and repo
     await workflow_activities.update_circular_status(

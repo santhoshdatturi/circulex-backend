@@ -164,6 +164,18 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_implementation_spec",
+        "description": "Retrieve the Markdown implementation spec generated for a circular's target repositories.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "circular_id": {"type": "string", "description": "Circular UUID."},
+            },
+            "required": ["circular_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "manage_parameter_proposal",
         "description": "Submit a proposed DB parameter value or record an approve/reject review decision.",
         "parameters": {

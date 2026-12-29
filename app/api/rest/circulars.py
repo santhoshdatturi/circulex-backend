@@ -1,7 +1,7 @@
 from typing import Annotated, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import (
@@ -156,6 +156,24 @@ async def get_circular_compliance_report(
         db,
         circular_id=circular_id,
         team_id=team_id,
+    )
+
+
+@router.get("/{circular_id}/implementation-spec")
+async def get_circular_implementation_spec(
+    circular_id: UUID,
+    team_id: Annotated[str, Depends(get_current_team_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> Response:
+    """Returns the generated Markdown implementation spec for a circular."""
+    content = await compliance_report_service.get_implementation_spec(
+        db,
+        circular_id=circular_id,
+        team_id=team_id,
+    )
+    return Response(
+        content=content or "",
+        media_type="text/markdown; charset=utf-8",
     )
 
 

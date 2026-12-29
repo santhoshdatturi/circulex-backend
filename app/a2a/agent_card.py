@@ -43,8 +43,13 @@ def build_circulex_skills() -> list[AgentSkill]:
             name="List & Inspect Regulatory Circulars",
             description=(
                 "Lists regulatory circulars for the authenticated bank team (optionally "
-                "filtered by status) or retrieves full details and linked repository PRs "
-                "for a specific circular_id."
+                "filtered by status) or polls a specific circular_id for live progress, code-change status per "
+                "repository, opened GitHub PR links (repositories[*].pr_url, pr_number, "
+                "branch_name, status), live_stage, and artifact readiness flags "
+                "(report_available, implementation_spec_available). Always poll this "
+                "skill with circular_id after submit-circular to track status, repo "
+                "changes/PRs, and when get-implementation-spec and get-compliance-report "
+                "are ready."
             ),
             tags=["circulars", "compliance", "status", "pull-requests"],
             examples=[
@@ -88,7 +93,11 @@ def build_circulex_skills() -> list[AgentSkill]:
                 "DB parameter proposals. Interprets regulatory clauses, "
                 "maps obligations against connected bank policies, prepares code and "
                 "parameter updates with verification checks, and opens pull requests on "
-                "selected target repositories."
+                "selected target repositories. After submission, poll list-circulars with "
+                "the returned circular id to track status, "
+                "live_stage, per-repository change status, opened PR links, "
+                "report_available, and implementation_spec_available, and fetch "
+                "get-implementation-spec and get-compliance-report once ready."
             ),
             tags=[
                 "circulars",
@@ -130,12 +139,37 @@ def build_circulex_skills() -> list[AgentSkill]:
             security_requirements=bearer_requirement,
         ),
         AgentSkill(
+            id="get-implementation-spec",
+            name="Retrieve Implementation Spec",
+            description=(
+                "Fetches the Markdown coding task specification built from extracted "
+                "regulatory clauses, bank policy mappings (when MCP is connected), "
+                "target repository names, and detected verification commands (generated "
+                "before the coding agent inspects repository source code). Poll "
+                "list-circulars with circular_id until implementation_spec_available is "
+                "true (or live_stage reaches running_coding_agent), or poll this skill "
+                "until it returns non-empty Markdown."
+            ),
+            tags=["implementation-spec", "clauses", "markdown", "repositories"],
+            examples=[
+                '{"skill": "get-implementation-spec", "circular_id": "<uuid>"}',
+                "Get implementation spec for <uuid>",
+            ],
+            input_modes=["application/json", "text/plain"],
+            output_modes=["text/markdown", "application/json", "text/plain"],
+            security_requirements=bearer_requirement,
+        ),
+        AgentSkill(
             id="get-compliance-report",
             name="Retrieve Compliance Report & Proposals",
             description=(
                 "Fetches the generated compliance report for a circular, including "
                 "clause references, bank obligation mappings, code/parameter changes, impact "
-                "analysis, and DB parameter proposals."
+                "analysis, DB parameter proposals, and opened pull_requests (with pr_url). "
+                "Poll list-circulars with circular_id until report_available is true "
+                "(typically right after mapping_obligations finishes when MCP mappings "
+                "exist, or once processing completes), or poll this skill until "
+                "report_available is true."
             ),
             tags=["compliance-report", "clauses", "obligations", "backtesting"],
             examples=[

@@ -251,6 +251,7 @@ class CirculexAgentExecutor(AgentExecutor):
             "submit-circular": _SkillSpec(self._handle_submit_circular, _ANALYST_ROLES),
             "retry-circular": _SkillSpec(self._handle_retry_circular, _ANALYST_ROLES),
             "get-compliance-report": _SkillSpec(self._handle_compliance_report),
+            "get-implementation-spec": _SkillSpec(self._handle_implementation_spec),
             "manage-parameter-proposal": _SkillSpec(self._handle_manage_proposal),
             "list-connected-resources": _SkillSpec(self._handle_list_resources),
             "get-circular-usage": _SkillSpec(self._handle_circular_usage),
@@ -586,6 +587,28 @@ class CirculexAgentExecutor(AgentExecutor):
                 f"({len(report.obligation_mappings)} obligation mapping(s), "
                 f"{len(report.parameter_proposals)} parameter proposal(s))."
             ),
+        )
+
+    async def _handle_implementation_spec(
+        self,
+        db: AsyncSession,
+        caller: AuthenticatedCaller,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        circular_id = _require_uuid(params, "circular_id")
+        content = await compliance_report_service.get_implementation_spec(
+            db,
+            circular_id=circular_id,
+            team_id=caller.team_id,
+        )
+        summary = (
+            content
+            if content is not None
+            else f"Implementation spec is not available yet for circular {circular_id}."
+        )
+        return (
+            {"implementation_spec": content or ""},
+            summary,
         )
 
     async def _handle_manage_proposal(

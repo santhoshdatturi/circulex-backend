@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
 from app.infrastructure.storage.errors import StorageError
 from app.models.circular import (
+    CircularRepository,
     CircularRepositoryStatus,
     CircularStatus,
     RegulatoryCircular,
@@ -33,6 +35,7 @@ from app.models.compliance_report import (
     ObligationMappingView,
     ParameterProposalReviewStatus,
     ParameterProposalView,
+    PullRequestSummary,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,10 @@ logger = logging.getLogger(__name__)
 
 def _report_object_key(team_id: str, circular_id: UUID) -> str:
     return f"{team_id}/{circular_id}/compliance_report.json"
+
+
+def _implementation_spec_object_key(team_id: str, circular_id: UUID) -> str:
+    return f"{team_id}/{circular_id}/implementation_spec.md"
 
 
 def _reviews_object_key(team_id: str, circular_id: UUID) -> str:
@@ -58,14 +65,18 @@ async def _load_team_circular(
         col(RegulatoryCircular.team_id) == team_id,
     )
     if with_repositories:
-        stmt = stmt.options(selectinload(cast(Any, RegulatoryCircular.repositories)))
+        stmt = stmt.options(
+            selectinload(cast(Any, RegulatoryCircular.repositories)).selectinload(
+                cast(Any, CircularRepository.repository)
+            )
+        )
     circular = (await db.execute(stmt)).scalar_one_or_none()
     if circular is None:
         raise CircularNotFound(str(circular_id))
     return circular
 
 
-async def _download_json_object(key: str) -> dict[str, Any] | None:
+async def _download_report_text(key: str) -> str | None:
     try:
         raw = await storage_ops.download(key, StorageScope.REPORT)
     except StorageError as exc:
@@ -77,8 +88,19 @@ async def _download_json_object(key: str) -> dict[str, Any] | None:
     if raw is None:
         return None
     try:
-        loaded = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        logger.warning("Corrupt UTF-8 report artifact at %s: %s", key, exc)
+        return None
+
+
+async def _download_json_object(key: str) -> dict[str, Any] | None:
+    text = await _download_report_text(key)
+    if text is None:
+        return None
+    try:
+        loaded = json.loads(text)
+    except json.JSONDecodeError as exc:
         logger.warning("Corrupt compliance JSON at %s: %s", key, exc)
         return None
     return loaded if isinstance(loaded, dict) else None
@@ -184,16 +206,40 @@ def _merge_proposals(
     return views
 
 
+def _build_pull_request_summaries(
+    circular: RegulatoryCircular,
+) -> list[PullRequestSummary]:
+    return [
+        PullRequestSummary(
+            repository_id=link.repository_id,
+            repository_full_name=link.repository.full_name if link.repository else "",
+            branch_name=link.branch_name,
+            pr_number=link.pr_number,
+            pr_url=link.pr_url,
+            status=link.status,
+        )
+        for link in circular.repositories
+        if link.pr_url
+    ]
+
+
 async def get_compliance_report(
     db: AsyncSession,
     *,
     circular_id: UUID,
     team_id: str,
 ) -> ComplianceReportRead:
-    await _load_team_circular(db, circular_id=circular_id, team_id=team_id)
+    circular = await _load_team_circular(
+        db, circular_id=circular_id, team_id=team_id, with_repositories=True
+    )
+    pull_requests = _build_pull_request_summaries(circular)
     report_data = await _download_json_object(_report_object_key(team_id, circular_id))
     if report_data is None:
-        return ComplianceReportRead(circular_id=circular_id, report_available=False)
+        return ComplianceReportRead(
+            circular_id=circular_id,
+            report_available=False,
+            pull_requests=pull_requests,
+        )
 
     reviews = (
         await _download_json_object(_reviews_object_key(team_id, circular_id))
@@ -219,7 +265,45 @@ async def get_compliance_report(
         ],
         obligation_mappings=mappings,
         parameter_proposals=proposals,
+        pull_requests=pull_requests,
     )
+
+
+async def get_implementation_spec(
+    db: AsyncSession,
+    *,
+    circular_id: UUID,
+    team_id: str,
+) -> str | None:
+    await _load_team_circular(db, circular_id=circular_id, team_id=team_id)
+    return await _download_report_text(
+        _implementation_spec_object_key(team_id, circular_id)
+    )
+
+
+async def get_artifact_availability(
+    *,
+    team_id: str,
+    circular_id: UUID,
+) -> tuple[bool, bool]:
+    """Return `(report_available, implementation_spec_available)` without failing status polls."""
+
+    async def _safe_exists(key: str) -> bool:
+        try:
+            return await storage_ops.exists(key, StorageScope.REPORT)
+        except StorageError:
+            logger.debug(
+                "Artifact availability check failed for %s",
+                key,
+                exc_info=True,
+            )
+            return False
+
+    report_exists, spec_exists = await asyncio.gather(
+        _safe_exists(_report_object_key(team_id, circular_id)),
+        _safe_exists(_implementation_spec_object_key(team_id, circular_id)),
+    )
+    return report_exists, spec_exists
 
 
 async def _load_report_and_proposal(

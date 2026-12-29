@@ -840,8 +840,12 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
         s3_store[object_key] = file_stream
         return f"https://s3.example.com/reports/{object_key}"
 
+    async def _fake_exists(object_key: str, _scope: object) -> bool:
+        return object_key in s3_store
+
     monkeypatch.setattr(storage_ops, "download", _fake_download)
     monkeypatch.setattr(storage_ops, "upload", _fake_upload)
+    monkeypatch.setattr(storage_ops, "exists", _fake_exists)
 
     empty_report = await client.get(
         f"{API}/circulars/{circular_id}/report",
@@ -849,6 +853,14 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     )
     assert empty_report.status_code == 200
     assert empty_report.json()["report_available"] is False
+
+    empty_spec = await client.get(
+        f"{API}/circulars/{circular_id}/implementation-spec",
+        headers=analyst_headers,
+    )
+    assert empty_spec.status_code == 200
+    assert empty_spec.text == ""
+    assert empty_spec.headers["content-type"].startswith("text/markdown")
 
     s3_store[report_key] = json.dumps(
         {
@@ -898,17 +910,30 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     ).json()
     assert circular_obj["id"] == circular_id
     assert circular_obj["status"] == "awaiting_review"
+    assert circular_obj["report_available"] is True
+    assert circular_obj["implementation_spec_available"] is False
 
     fetched = await client.get(
         f"{API}/circulars/{circular_id}/report",
         headers=analyst_headers,
     )
     assert fetched.status_code == 200
+
+    spec_key = f"{team_id}/{circular_id}/implementation_spec.md"
+    s3_store[spec_key] = b"# Regulatory Compliance Implementation Task\n\n- **4.1**: Reduce cap"
+    fetched_spec = await client.get(
+        f"{API}/circulars/{circular_id}/implementation-spec",
+        headers=analyst_headers,
+    )
+    assert fetched_spec.status_code == 200
+    assert fetched_spec.headers["content-type"].startswith("text/markdown")
+    assert "Reduce cap" in fetched_spec.text
     body = fetched.json()
     assert body["report_available"] is True
     assert body["change_scope"] == "db_only"
     assert body["clause_references"] == ["4.1"]
     assert body["obligation_mappings"][0]["mcp_source"] == "payments__get_policy_detail"
+    assert body["pull_requests"] == []
     assert "change_overview" not in body
     assert "parameter_changes" not in body
     assert "verification_results" not in body

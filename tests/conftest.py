@@ -100,17 +100,20 @@ def mock_s3(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
     upload_mock = AsyncMock(return_value="https://s3.example.com/circulars/uploaded")
     upload_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-put")
     download_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-get")
+    exists_mock = AsyncMock(return_value=False)
     delete_mock = AsyncMock(return_value=None)
 
     monkeypatch.setattr(storage_ops, "upload", upload_mock)
     monkeypatch.setattr(storage_ops, "generate_upload_url", upload_url_mock)
     monkeypatch.setattr(storage_ops, "generate_download_url", download_url_mock)
+    monkeypatch.setattr(storage_ops, "exists", exists_mock)
     monkeypatch.setattr(storage_ops, "delete", delete_mock)
 
     return {
         "upload": upload_mock,
         "generate_upload_url": upload_url_mock,
         "generate_download_url": download_url_mock,
+        "exists": exists_mock,
         "delete": delete_mock,
     }
 

@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.models.circular import CircularRepositoryStatus
+
 
 class ParameterProposalReviewStatus(StrEnum):
     PENDING_SUBMISSION = "pending_submission"
@@ -43,6 +45,15 @@ class ObligationMappingView(BaseModel):
     required_change: str
 
 
+class PullRequestSummary(BaseModel):
+    repository_id: UUID
+    repository_full_name: str = ""
+    branch_name: Optional[str] = None
+    pr_number: Optional[int] = None
+    pr_url: str
+    status: CircularRepositoryStatus
+
+
 class ComplianceReportRead(BaseModel):
     circular_id: UUID
     report_available: bool = True
@@ -52,6 +63,7 @@ class ComplianceReportRead(BaseModel):
     clause_references: list[str] = Field(default_factory=list)
     obligation_mappings: list[ObligationMappingView] = Field(default_factory=list)
     parameter_proposals: list[ParameterProposalView] = Field(default_factory=list)
+    pull_requests: list[PullRequestSummary] = Field(default_factory=list)
 
 
 class MakerSubmitRequest(BaseModel):

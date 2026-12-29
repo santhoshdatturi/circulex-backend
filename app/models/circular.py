@@ -195,6 +195,8 @@ class CircularRead(BaseModel):
     failed_at: Optional[datetime] = None
     live_stage: Optional[str] = None
     live_stage_detail: Optional[str] = None
+    report_available: bool = False
+    implementation_spec_available: bool = False
     temporal_workflow_id: Optional[str] = None
     repositories: List[CircularRepositoryRead] = PydanticField(default_factory=list)
     created_at: datetime

@@ -171,6 +171,29 @@ async def generate_download_url(
         raise error_type("Failed to generate download url.") from exc
 
 
+async def exists(object_key: str, scope: StorageScope) -> bool:
+    """Return True if an object exists in S3, False if missing (404/NoSuchKey)."""
+    try:
+        key = _build_key(scope, object_key)
+        async with get_s3_client() as s3:
+            await s3.head_object(
+                Bucket=settings.AWS_S3_BUCKET_NAME,
+                Key=key,
+            )
+        return True
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code")
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in ("404", "NoSuchKey", "NotFound") or status == 404:
+            return False
+        error_type = _map_s3_error(exc, operation="download")
+        raise error_type("Failed to check object existence.") from exc
+    except ValueError as exc:
+        raise StorageBackendError("Storage configuration error.") from exc
+    except (BotoCoreError, Exception) as exc:
+        raise StorageBackendError("Failed to check object existence.") from exc
+
+
 async def download(object_key: str, scope: StorageScope) -> bytes | None:
     """Download an object from S3."""
     try:
