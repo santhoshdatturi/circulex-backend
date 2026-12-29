@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -12,6 +13,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from app.core.errors import (
     CircularNotFound,
+    CircularTargetsRequired,
     ConflictError,
     DependencyUnavailable,
     ErrorCode,
@@ -32,6 +34,7 @@ from app.models.circular import (
 )
 from app.models.file import StoredFile
 from app.models.github import ConnectedRepository
+from app.models.mcp import McpServer
 from app.services import (
     auth_service,
     sandbox_service,
@@ -238,11 +241,29 @@ async def create_circular(
         exclude={"repository_ids", "file_id", "source_url", "title"}
     )
     s3_object_key: str | None = None
+    normalized_url: str | None = None
 
     if payload.source_url is not None:
-        normalized_url = url_ingestion_service.validate_public_circular_url(
-            payload.source_url
+        normalized_url = await asyncio.to_thread(
+            url_ingestion_service.validate_public_circular_url,
+            payload.source_url,
         )
+
+    if not deduped_repo_ids:
+        has_active_mcp = (
+            await db.execute(
+                select(McpServer.id)
+                .where(
+                    col(McpServer.team_id) == team_id,
+                    col(McpServer.is_active).is_(True),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none() is not None
+        if not has_active_mcp:
+            raise CircularTargetsRequired()
+
+    if normalized_url is not None:
         await auth_service.ensure_user_and_team_exist(
             db, user_id=user_id, team_id=team_id
         )

@@ -70,6 +70,13 @@ def register_error_handlers(app: FastAPI) -> None:
                 exc.context,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
+        else:
+            logger.warning(
+                "Application error status=%s code=%s message=%s",
+                status_code,
+                exc.code,
+                exc.safe_message,
+            )
 
         return JSONResponse(
             status_code=status_code,

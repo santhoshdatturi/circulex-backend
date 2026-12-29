@@ -26,6 +26,7 @@ from app.infrastructure.providers import github as github_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.models.circular import CircularStatus, RegulatoryCircular
 from app.models.file import StoredFile
+from app.models.mcp import McpServer
 from app.services import auth_service
 
 API = settings.API_V1_STR
@@ -239,6 +240,19 @@ async def test_github_multi_repo_and_circular_workflow(
     assert upload_resp.status_code == 201
     file_id = upload_resp.json()["file_id"]
 
+    # Omitting repository_ids without an active MCP server fails cleanly without activating the file
+    no_targets_resp = await client.post(
+        f"{API}/circulars",
+        headers=team_headers,
+        json={
+            "title": "Missing Targets",
+            "regulator": "RBI",
+            "file_id": file_id,
+        },
+    )
+    assert no_targets_resp.status_code == 400
+    assert no_targets_resp.json()["error"]["code"] == "circular_targets_required"
+
     circular_resp = await client.post(
         f"{API}/circulars",
         headers=team_headers,
@@ -276,7 +290,11 @@ async def test_github_multi_repo_and_circular_workflow(
     reuse_resp = await client.post(
         f"{API}/circulars",
         headers=team_headers,
-        json={"title": "Duplicate", "file_id": file_id},
+        json={
+            "title": "Duplicate",
+            "file_id": file_id,
+            "repository_ids": [repo1["id"]],
+        },
     )
     assert reuse_resp.status_code == 400
     assert reuse_resp.json()["error"]["code"] == "invalid_file_state"
@@ -770,6 +788,20 @@ async def test_circular_compliance_report_and_maker_checker_workflow(
     same_user_reviewer_headers = {
         "Authorization": f"Bearer mock-token-maker_1|{team_id}|org:reviewer"
     }
+
+    await auth_service.ensure_user_and_team_exist(
+        db_session, user_id="maker_1", team_id=team_id
+    )
+    db_session.add(
+        McpServer(
+            team_id=team_id,
+            created_by_id="maker_1",
+            name="Core Banking MCP",
+            url="https://mcp.bank.example.com/mcp",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
 
     upload_resp = await client.post(
         f"{API}/files/upload-url",

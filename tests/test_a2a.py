@@ -132,6 +132,14 @@ async def test_agent_card_discovery_and_single_agent_skills(
     assert legacy_resp.status_code == 200
     assert legacy_resp.json()["name"] == "Circulex Compliance Orchestrator"
 
+    submit_skill = next(
+        skill for skill in card_json["skills"] if skill["id"] == "submit-circular"
+    )
+    assert any(
+        '"source_url"' in example and '"repository_ids"' in example
+        for example in submit_skill["examples"]
+    )
+
 
 async def test_a2a_capabilities_public_v1_and_v03_compat(
     client: AsyncClient,
@@ -1170,11 +1178,17 @@ async def test_dashboard_agent_tokens_inherit_role_expiry_and_revoke(
 async def test_a2a_and_rest_submit_circular_from_public_url(
     client: AsyncClient,
     mock_s3: dict[str, AsyncMock],
+    mock_github: dict[str, AsyncMock],
     mock_temporal: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    del mock_github
     analyst_headers = {
         "Authorization": "Bearer mock-token-url_analyst|org_team_url|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    admin_headers = {
+        "Authorization": "Bearer mock-token-url_admin|org_team_url|org:admin",
         "A2A-Version": "1.0",
     }
 
@@ -1323,9 +1337,9 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         assert get_resp.status_code == 200
         return get_resp.json()
 
-    # 1. HTML public URL via A2A submit-circular (returns immediately as ingesting, then activity extracts title + Markdown)
+    # 0. A2A submit-circular without repository_ids or an active MCP server returns INPUT_REQUIRED
     html_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0"
-    html_resp = await client.post(
+    missing_target_resp = await client.post(
         "/a2a",
         headers=analyst_headers,
         json=_rpc_send_message(
@@ -1340,11 +1354,79 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
             ]
         ),
     )
+    assert missing_target_resp.status_code == 200
+    missing_target_task = missing_target_resp.json()["result"]["task"]
+    assert missing_target_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    missing_target_data = missing_target_task["status"]["message"]["parts"][0]["data"]
+    assert missing_target_data["status"] == "input_required"
+    assert missing_target_data["missing_fields"] == ["repository_ids"]
+    assert missing_target_data["available_repositories"] == []
+
+    # Connect GitHub repositories for org_team_url; omitting repository_ids now lists available_repositories
+    install_url_resp = await client.get(
+        f"{API}/github/install-url", headers=admin_headers
+    )
+    assert install_url_resp.status_code == 200
+    install_state = parse_qs(urlparse(install_url_resp.json()["install_url"]).query)[
+        "state"
+    ][0]
+    cb_resp = await client.post(
+        f"{API}/github/installations/callback",
+        headers=admin_headers,
+        json={"github_installation_id": 654321, "state": install_state},
+    )
+    assert cb_resp.status_code == 200
+    repos_resp = await client.get(f"{API}/github/repositories", headers=analyst_headers)
+    assert repos_resp.status_code == 200
+    url_repo_ids = [r["id"] for r in repos_resp.json()]
+    assert url_repo_ids
+
+    missing_repo_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "submit-circular",
+                        "source_url": html_url,
+                        "regulator": "RBI",
+                    }
+                }
+            ]
+        ),
+    )
+    assert missing_repo_resp.status_code == 200
+    missing_repo_task = missing_repo_resp.json()["result"]["task"]
+    assert missing_repo_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    missing_repo_data = missing_repo_task["status"]["message"]["parts"][0]["data"]
+    assert [r["id"] for r in missing_repo_data["available_repositories"]] == url_repo_ids
+
+    # 1. HTML public URL via A2A submit-circular with repository_ids (returns immediately as ingesting, then activity extracts title + Markdown)
+    html_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "submit-circular",
+                        "source_url": html_url,
+                        "regulator": "RBI",
+                        "repository_ids": [url_repo_ids[0]],
+                    }
+                }
+            ]
+        ),
+    )
     assert html_resp.status_code == 200
     html_body = html_resp.json()
     assert html_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
     queued_html_circular = _extract_artifact_data(html_body)["circular"]
     assert queued_html_circular["source_url"] == html_url
+    assert [r["repository_id"] for r in queued_html_circular["repositories"]] == [
+        url_repo_ids[0]
+    ]
     html_circular = await _run_queued_ingestion(queued_html_circular)
     assert (
         html_circular["title"] == "Reserve Bank of India - KYC Master Direction Update"
@@ -1362,7 +1444,28 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
     assert "console.log" not in uploaded_md_text
     assert "Copyright RBI" not in uploaded_md_text
 
-    # 2. Bare public PDF URL in A2A plain text (works even without AI gateway configured)
+    # Connect an active Bank MCP server for org_team_url so repository_ids can be omitted for MCP/DB workflows
+    mcp_resp = await client.post(
+        "/a2a",
+        headers=admin_headers,
+        json=_rpc_send_message(
+            parts=[
+                {
+                    "data": {
+                        "skill": "manage-mcp-servers",
+                        "action": "create",
+                        "name": "Core Banking MCP",
+                        "url": "https://mcp.bank.example.com/sse",
+                        "is_active": True,
+                    }
+                }
+            ]
+        ),
+    )
+    assert mcp_resp.status_code == 200
+    assert mcp_resp.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+    # 2. Bare public PDF URL in A2A plain text (works with active MCP server even without repository_ids or AI gateway)
     monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "")
     pdf_url = (
         "https://rbidocs.rbi.org.in/rdocs/notification/PDFs/"

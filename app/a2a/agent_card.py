@@ -82,7 +82,10 @@ def build_circulex_skills() -> list[AgentSkill]:
                 "Submits a regulatory circular for automated compliance analysis from "
                 "either an uploaded file_id (obtained via request-upload-url or "
                 "list-connected-resources) OR a public HTTPS source_url (PDF, HTML "
-                "notification page, or text/Markdown). Interprets regulatory clauses, "
+                "notification page, or text/Markdown). Requires at least one target: "
+                "supply repository_ids (supported with both source_url and file_id) for "
+                "code changes and PRs, or have an active Bank MCP server connected for "
+                "DB parameter proposals. Interprets regulatory clauses, "
                 "maps obligations against connected bank policies, prepares code and "
                 "parameter updates with verification checks, and opens pull requests on "
                 "selected target repositories."
@@ -98,7 +101,7 @@ def build_circulex_skills() -> list[AgentSkill]:
                 (
                     '{"skill": "submit-circular", "source_url": '
                     '"https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0", '
-                    '"regulator": "RBI"}'
+                    '"regulator": "RBI", "repository_ids": ["<repo-uuid>"]}'
                 ),
                 (
                     '{"skill": "submit-circular", "file_id": "<uuid>", '

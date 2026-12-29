@@ -22,7 +22,7 @@ _SYSTEM_PROMPT = (
     "Select the single most appropriate tool for the caller's request and extract its "
     "parameters accurately. Never invent UUIDs, file_ids, URLs, or proposal_ids. "
     "For submit_circular, either a public source_url (with optional title) OR a file_id "
-    "with title is required. "
+    "with title is required; repository_ids can be passed alongside either source_url or file_id. "
     "If a required parameter (such as circular_id, filename, file_id/source_url, or "
     "proposal_id) is missing and cannot be inferred from the prompt, ask a concise "
     "clarifying question in plain text instead of calling a tool."
@@ -99,7 +99,9 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Submit a regulatory circular for automated compliance analysis. "
             "Accepts either a public HTTPS source_url (PDF, HTML notification page, or "
-            "text/Markdown; title is optional and auto-detected) OR an uploaded file_id with title."
+            "text/Markdown; title is optional and auto-detected) OR an uploaded file_id with title. "
+            "Supply repository_ids alongside either source_url or file_id when targeting repositories "
+            "(at least one repository_id or an active Bank MCP server is required)."
         ),
         "parameters": {
             "type": "object",
@@ -125,7 +127,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "repository_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Connected repository UUIDs to update.",
+                    "description": (
+                        "Connected repository UUIDs to update (supported with both "
+                        "source_url and file_id)."
+                    ),
                 },
             },
             "additionalProperties": False,
@@ -306,6 +311,7 @@ class InputRequired:
     """Clarifying prompt returned when required skill parameters are missing."""
 
     message: str
+    data: dict[str, Any] = field(default_factory=dict)
 
 
 type SkillRouteResult = SkillMatch | InputRequired

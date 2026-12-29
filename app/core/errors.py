@@ -40,6 +40,7 @@ class ErrorCode(StrEnum):
     INTERNAL_OPERATION_FAILED = "internal_operation_failed"
     FILENAME_REQUIRED = "filename_required"
     INVALID_FILE_STATE = "invalid_file_state"
+    CIRCULAR_TARGETS_REQUIRED = "circular_targets_required"
 
 
 class AppError(Exception):
@@ -125,6 +126,14 @@ class UrlAccessBlocked(ValidationFailed):
             message,
             code=ErrorCode.URL_ACCESS_BLOCKED,
             context=context,
+        )
+
+
+class CircularTargetsRequired(ValidationFailed):
+    def __init__(self) -> None:
+        super().__init__(
+            "Select at least one repository or connect an active MCP server.",
+            code=ErrorCode.CIRCULAR_TARGETS_REQUIRED,
         )
 
 

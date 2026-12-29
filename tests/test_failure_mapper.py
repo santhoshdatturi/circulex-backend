@@ -19,7 +19,9 @@ from temporalio.exceptions import (
 )
 
 from app.infrastructure.providers import temporal as temporal_provider
+from app.models.mcp import McpServer
 from app.models.sandbox import SandboxInstance, SandboxStatus
+from app.services import auth_service
 from app.workflows import activities as workflow_activities
 from app.workflows.contracts import (
     RepoErrorDetail,
@@ -296,6 +298,19 @@ async def test_url_ingestion_failure_persists_without_sandbox(
         test_conftest.test_async_session_factory,
     )
     headers = {"Authorization": "Bearer mock-token-usr_url_err|org_url_err|org:analyst"}
+    await auth_service.ensure_user_and_team_exist(
+        db_session, user_id="usr_url_err", team_id="org_url_err"
+    )
+    db_session.add(
+        McpServer(
+            team_id="org_url_err",
+            created_by_id="usr_url_err",
+            name="Core Banking MCP",
+            url="https://mcp.bank.example.com/mcp",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
     create_resp = await client.post(
         "/v1/circulars",
         headers=headers,

@@ -21,7 +21,8 @@ from app.core.errors import ExternalServiceFailed, UrlAccessBlocked, ValidationF
 from app.infrastructure.providers import temporal as temporal_provider
 from app.models.circular import CircularStatus, RegulatoryCircular
 from app.models.file import StoredFile
-from app.services import url_ingestion_service
+from app.models.mcp import McpServer
+from app.services import auth_service, url_ingestion_service
 from app.workflows import activities as workflow_activities
 from app.workflows.circular_workflow import CircularImplementationWorkflow
 from app.workflows.contracts import (
@@ -248,6 +249,19 @@ async def test_url_ingestion_to_sandbox_e2e(
     headers = {
         "Authorization": "Bearer mock-token-e2e_user|org_team_e2e|org:analyst",
     }
+    await auth_service.ensure_user_and_team_exist(
+        db_session, user_id="e2e_user", team_id="org_team_e2e"
+    )
+    db_session.add(
+        McpServer(
+            team_id="org_team_e2e",
+            created_by_id="e2e_user",
+            name="Core Banking MCP",
+            url="https://mcp.bank.example.com/mcp",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
     source_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=99999&Mode=0"
 
     async with await WorkflowEnvironment.start_time_skipping() as env:
@@ -430,6 +444,19 @@ async def test_fetch_url_rejects_rbi_captcha_on_pdf_and_workflow_fails_fast(
     headers = {
         "Authorization": "Bearer mock-token-bot_user|org_team_bot|org:analyst",
     }
+    await auth_service.ensure_user_and_team_exist(
+        db_session, user_id="bot_user", team_id="org_team_bot"
+    )
+    db_session.add(
+        McpServer(
+            team_id="org_team_bot",
+            created_by_id="bot_user",
+            name="Core Banking MCP",
+            url="https://mcp.bank.example.com/mcp",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
     async with await WorkflowEnvironment.start_time_skipping() as env:
         monkeypatch.setattr(
             temporal_provider,

@@ -36,6 +36,7 @@ from app.models.file import StoredFile
 from app.models.github import ConnectedRepository, GitHubInstallation
 from app.models.mcp import McpAuthType, McpServer, McpTransport
 from app.models.sandbox import SandboxInstance, SandboxStatus
+from app.services import auth_service
 from app.workflows import activities as wf_activities
 from app.workflows.activities import record_circular_pull_requests
 from app.workflows.contracts import (
@@ -525,6 +526,19 @@ async def test_circular_upload_rolls_back_when_temporal_unavailable(
     }
     session_resp = await client.post("/v1/auth/session", headers=admin_headers)
     assert session_resp.status_code == 200
+    await auth_service.ensure_user_and_team_exist(
+        db_session, user_id="clerk_user_rollback", team_id="org_team_rb"
+    )
+    db_session.add(
+        McpServer(
+            team_id="org_team_rb",
+            created_by_id="clerk_user_rollback",
+            name="Core Banking MCP",
+            url="https://mcp.bank.example.com/mcp",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
 
     upload_resp = await client.post(
         "/v1/files/upload-url",

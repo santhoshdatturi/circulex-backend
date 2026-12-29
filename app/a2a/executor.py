@@ -37,6 +37,7 @@ from app.core.constants import TeamRole
 from app.core.errors import (
     AppError,
     AuthenticationError,
+    CircularTargetsRequired,
     Forbidden,
     McpServerNotFound,
     ValidationFailed,
@@ -197,9 +198,41 @@ def _extract_authorization_header(context: RequestContext) -> str | None:
 class _SkillSpec:
     handler: Callable[
         [AsyncSession, AuthenticatedCaller, dict[str, Any]],
-        Awaitable[tuple[dict[str, Any], str]],
+        Awaitable[tuple[dict[str, Any], str] | InputRequired],
     ]
     allowed_roles: tuple[TeamRole, ...] | None = None
+
+
+async def _send_input_required(updater: TaskUpdater, prompt: InputRequired) -> None:
+    await updater.requires_input(
+        updater.new_agent_message(
+            [
+                _struct_part(
+                    {
+                        "status": "input_required",
+                        "message": prompt.message,
+                        **prompt.data,
+                    }
+                )
+            ]
+        )
+    )
+
+
+async def _list_team_repositories(
+    db: AsyncSession, team_id: str
+) -> list[ConnectedRepository]:
+    return list(
+        (
+            await db.execute(
+                select(ConnectedRepository)
+                .where(col(ConnectedRepository.team_id) == team_id)
+                .order_by(col(ConnectedRepository.created_at).desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
 
 
 class CirculexAgentExecutor(AgentExecutor):
@@ -271,15 +304,7 @@ class CirculexAgentExecutor(AgentExecutor):
         try:
             route = await _resolve_skill_and_params(payload, raw_text)
             if isinstance(route, InputRequired):
-                await updater.requires_input(
-                    updater.new_agent_message(
-                        [
-                            _struct_part(
-                                {"status": "input_required", "message": route.message}
-                            )
-                        ]
-                    )
-                )
+                await _send_input_required(updater, route)
                 return
 
             skill_id = route.skill_id
@@ -298,7 +323,11 @@ class CirculexAgentExecutor(AgentExecutor):
                     )
                     if spec.allowed_roles is not None:
                         _require_role(caller, spec.allowed_roles)
-                    result, summary = await spec.handler(db, caller, route.params)
+                    outcome = await spec.handler(db, caller, route.params)
+                if isinstance(outcome, InputRequired):
+                    await _send_input_required(updater, outcome)
+                    return
+                result, summary = outcome
         except AuthenticationError as exc:
             auth_payload = {
                 "error": {
@@ -479,7 +508,7 @@ class CirculexAgentExecutor(AgentExecutor):
         db: AsyncSession,
         caller: AuthenticatedCaller,
         params: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
+    ) -> tuple[dict[str, Any], str] | InputRequired:
         normalized_params = (
             {**params, "source_url": params["url"]}
             if "url" in params and "source_url" not in params
@@ -488,12 +517,29 @@ class CirculexAgentExecutor(AgentExecutor):
         create_payload = _validate_model(
             CircularCreate, normalized_params, label="circular submission"
         )
-        circular = await circular_service.create_circular(
-            db,
-            team_id=caller.team_id,
-            user_id=caller.user_id,
-            payload=create_payload,
-        )
+        try:
+            circular = await circular_service.create_circular(
+                db,
+                team_id=caller.team_id,
+                user_id=caller.user_id,
+                payload=create_payload,
+            )
+        except CircularTargetsRequired as exc:
+            repos = await _list_team_repositories(db, caller.team_id)
+            return InputRequired(
+                message=exc.safe_message,
+                data={
+                    "missing_fields": ["repository_ids"],
+                    "available_repositories": [
+                        {
+                            "id": str(repo.id),
+                            "full_name": repo.full_name,
+                            "default_branch": repo.default_branch,
+                        }
+                        for repo in repos
+                    ],
+                },
+            )
         data = CircularRead.model_validate(circular).model_dump(mode="json")
         summary = (
             f"Accepted circular '{circular.title}' ({circular.id}); "
@@ -602,17 +648,7 @@ class CirculexAgentExecutor(AgentExecutor):
         caller: AuthenticatedCaller,
         _params: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        repos = list(
-            (
-                await db.execute(
-                    select(ConnectedRepository)
-                    .where(col(ConnectedRepository.team_id) == caller.team_id)
-                    .order_by(col(ConnectedRepository.created_at).desc())
-                )
-            )
-            .scalars()
-            .all()
-        )
+        repos = await _list_team_repositories(db, caller.team_id)
         mcp_servers = list(
             (
                 await db.execute(
