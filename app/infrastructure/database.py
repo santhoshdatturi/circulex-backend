@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from sqlalchemy import text
@@ -52,6 +53,19 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
             raise
         finally:
             await session.close()
+
+
+@asynccontextmanager
+async def open_app_db_session(app: Any | None = None) -> AsyncGenerator[AsyncSession, None]:
+    """Opens a DB session honoring FastAPI `dependency_overrides[get_db_session]`."""
+    overrides = getattr(app, "dependency_overrides", None)
+    provider = (
+        overrides.get(get_db_session, get_db_session)
+        if isinstance(overrides, dict)
+        else get_db_session
+    )
+    async with asynccontextmanager(provider)() as session:
+        yield session
 
 
 async def ensure_pricing_schema(conn: AsyncConnection) -> None:

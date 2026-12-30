@@ -9,6 +9,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
+from app.services.a2a_context_service import ConversationContextSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -388,12 +389,57 @@ async def _post_gateway_json(
     return items
 
 
+def _build_system_prompt(context: ConversationContextSnapshot | None) -> str:
+    if context is None:
+        return _SYSTEM_PROMPT
+
+    sections = [_SYSTEM_PROMPT]
+    active_entities = context.active_entities()
+    if active_entities:
+        sections.append(
+            "Conversation working context (use these IDs when the caller refers "
+            "implicitly to 'it', 'that circular', 'this file', 'that proposal', "
+            "or 'that MCP server' without repeating the ID, unless they specify a "
+            f"different one): {json.dumps(active_entities)}"
+        )
+
+    if context.pending_skill:
+        sections.append(
+            f"Pending incomplete skill from previous turn: '{context.pending_skill}' "
+            f"with partial parameters {json.dumps(context.pending_params, default=str)}. "
+            "If the caller's latest message supplies the missing parameter(s) or "
+            f"answers the clarification question, call '{context.pending_skill}' with "
+            "the merged parameters."
+        )
+
+    return "\n\n".join(sections)
+
+
+def _history_messages(
+    context: ConversationContextSnapshot | None, *, gemini: bool = False
+) -> list[dict[str, Any]]:
+    if context is None or not context.messages:
+        return []
+    if gemini:
+        return [
+            {
+                "role": "model" if item["role"] == "assistant" else "user",
+                "parts": [{"text": item["content"]}],
+            }
+            for item in context.messages
+        ]
+    return [
+        {"role": item["role"], "content": item["content"]} for item in context.messages
+    ]
+
+
 async def _call_openai_gateway(
     *,
     gateway_url: str,
     api_key: str,
     model_id: str,
     user_text: str,
+    context: ConversationContextSnapshot | None = None,
 ) -> SkillRouteResult:
     tools = [
         {
@@ -406,6 +452,11 @@ async def _call_openai_gateway(
         }
         for tool in _TOOL_DEFINITIONS
     ]
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_system_prompt(context)},
+        *_history_messages(context, gemini=False),
+        {"role": "user", "content": user_text},
+    ]
     choices = await _post_gateway_json(
         f"{gateway_url}/chat/completions",
         headers={
@@ -415,10 +466,7 @@ async def _call_openai_gateway(
         payload={
             "model": model_id,
             "temperature": 0.0,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_text},
-            ],
+            "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
         },
@@ -445,10 +493,15 @@ async def _call_gemini_gateway(
     api_key: str,
     model_id: str,
     user_text: str,
+    context: ConversationContextSnapshot | None = None,
 ) -> SkillRouteResult:
     base = gateway_url.rstrip("/")
     if not base.endswith("/v1beta") and not base.endswith("/v1"):
         base = f"{base}/v1beta"
+    contents: list[dict[str, Any]] = [
+        *_history_messages(context, gemini=True),
+        {"role": "user", "parts": [{"text": user_text}]},
+    ]
     candidates = await _post_gateway_json(
         f"{base}/models/{model_id}:generateContent",
         headers={
@@ -456,8 +509,8 @@ async def _call_gemini_gateway(
             "Content-Type": "application/json",
         },
         payload={
-            "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "systemInstruction": {"parts": [{"text": _build_system_prompt(context)}]},
+            "contents": contents,
             "tools": [{"functionDeclarations": _TOOL_DEFINITIONS}],
             "generationConfig": {"temperature": 0.0},
         },
@@ -481,7 +534,30 @@ async def _call_gemini_gateway(
 _BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
-async def route_natural_language_request(raw_text: str) -> SkillRouteResult:
+def _merge_pending_params(
+    result: SkillRouteResult,
+    context: ConversationContextSnapshot | None,
+) -> SkillRouteResult:
+    if (
+        isinstance(result, SkillMatch)
+        and context is not None
+        and context.pending_skill
+        and normalize_skill_id(result.skill_id)
+        == normalize_skill_id(context.pending_skill)
+        and context.pending_params
+    ):
+        return SkillMatch(
+            skill_id=result.skill_id,
+            params={**context.pending_params, **result.params},
+        )
+    return result
+
+
+async def route_natural_language_request(
+    raw_text: str,
+    *,
+    context: ConversationContextSnapshot | None = None,
+) -> SkillRouteResult:
     """
     Uses the configured lightweight extraction model to map a natural-language
     A2A prompt onto a typed Circulex skill and parameter dictionary.
@@ -490,23 +566,30 @@ async def route_natural_language_request(raw_text: str) -> SkillRouteResult:
     if not cleaned:
         return SkillMatch(skill_id="capabilities")
     if _BARE_URL_RE.match(cleaned):
-        return SkillMatch(skill_id="submit-circular", params={"source_url": cleaned})
+        return _merge_pending_params(
+            SkillMatch(skill_id="submit-circular", params={"source_url": cleaned}),
+            context,
+        )
 
     gateway_url, api_key, model_id = _resolve_gateway_config()
     try:
         if urlparse(gateway_url).hostname == "generativelanguage.googleapis.com":
-            return await _call_gemini_gateway(
+            result = await _call_gemini_gateway(
                 gateway_url=gateway_url,
                 api_key=api_key,
                 model_id=model_id,
                 user_text=cleaned,
+                context=context,
             )
-        return await _call_openai_gateway(
-            gateway_url=gateway_url,
-            api_key=api_key,
-            model_id=model_id,
-            user_text=cleaned,
-        )
+        else:
+            result = await _call_openai_gateway(
+                gateway_url=gateway_url,
+                api_key=api_key,
+                model_id=model_id,
+                user_text=cleaned,
+                context=context,
+            )
+        return _merge_pending_params(result, context)
     except (httpx.HTTPError, ValueError, KeyError) as exc:
         logger.warning("A2A LLM routing failed: %s", exc)
         raise DependencyUnavailable(

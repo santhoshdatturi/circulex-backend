@@ -13,12 +13,13 @@ from app.core.security import fetch_clerk_team_profile, fetch_clerk_user_profile
 from app.infrastructure.providers import github as github_provider
 from app.infrastructure.storage import operations as storage_ops
 from app.infrastructure.storage.enums import StorageScope
+from app.models.a2a import A2AContext
 from app.models.circular import CircularRepository, RegulatoryCircular
 from app.models.file import StoredFile
 from app.models.github import GitHubInstallation
 from app.models.team import Team
 from app.models.user import User
-from app.services import usage_service
+from app.services import a2a_context_service, usage_service
 
 logger = logging.getLogger(__name__)
 
@@ -274,8 +275,9 @@ async def delete_team_from_webhook(db: AsyncSession, team_id: str) -> None:
                 scope,
             )
 
-    # Delete child billing & circular records before StoredFile/Team to satisfy strict FKs
+    # Delete child billing, A2A, & circular records before StoredFile/Team to satisfy strict FKs
     await usage_service.delete_team_billing_records(db, team_id=team_id)
+    await a2a_context_service.delete_team_a2a_state(db, team_id=team_id)
     await db.execute(
         sa_delete(CircularRepository).where(col(CircularRepository.team_id) == team_id)
     )
@@ -298,6 +300,9 @@ async def handle_clerk_webhook(db: AsyncSession, event: dict[str, Any]) -> str:
     elif event_type == "user.deleted":
         clerk_user_id = data.get("id")
         if isinstance(clerk_user_id, str) and clerk_user_id:
+            await db.execute(
+                sa_delete(A2AContext).where(col(A2AContext.user_id) == clerk_user_id)
+            )
             await db.execute(sa_delete(User).where(col(User.id) == clerk_user_id))
     elif event_type in ("organization.created", "organization.updated"):
         await upsert_team_from_webhook(db, data)

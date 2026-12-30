@@ -14,6 +14,7 @@ from a2a.server.events import Event, EventQueue
 from a2a.types import TaskState, TaskStatusUpdateEvent
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
 from temporalio.exceptions import ApplicationError
 
 from app.a2a.executor import CirculexAgentExecutor
@@ -23,6 +24,13 @@ from app.core.errors import DependencyUnavailable
 from app.core.security import create_a2a_agent_jwt, create_github_install_state
 from app.infrastructure.providers import temporal as temporal_provider
 from app.infrastructure.storage import operations as storage_ops
+from app.main import app as fastapi_app
+from app.models.a2a import (
+    A2AContext,
+    A2ATaskEventRecord,
+    A2ATaskRecord,
+    A2ATaskVersionRecord,
+)
 from app.models.agent_token import AgentToken
 from app.models.circular import CircularStatus, RegulatoryCircular
 from app.models.mcp import (
@@ -31,7 +39,7 @@ from app.models.mcp import (
     McpServerTestResponse,
     McpToolInfo,
 )
-from app.services import mcp_service
+from app.services import auth_service, mcp_service
 from app.workflows import activities as workflow_activities
 from app.workflows.contracts import (
     PullRequestResult,
@@ -457,7 +465,10 @@ async def test_a2a_llm_router_openai_gemini_and_input_required(
     assert input_req.status_code == 200
     input_task = input_req.json()["result"]["task"]
     assert input_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
-    assert input_task["status"]["message"]["parts"][0]["data"]["status"] == "input_required"
+    assert (
+        input_task["status"]["message"]["parts"][0]["data"]["status"]
+        == "input_required"
+    )
 
     # Gemini AI Studio gateway works identically
     monkeypatch.setattr(
@@ -472,7 +483,10 @@ async def test_a2a_llm_router_openai_gemini_and_input_required(
     assert gemini_resp.status_code == 200
     gemini_task = gemini_resp.json()["result"]["task"]
     assert gemini_task["status"]["state"] == "TASK_STATE_COMPLETED"
-    assert gemini_task["status"]["message"]["parts"][0]["data"]["agent"] == "Circulex Compliance Orchestrator"
+    assert (
+        gemini_task["status"]["message"]["parts"][0]["data"]["agent"]
+        == "Circulex Compliance Orchestrator"
+    )
     assert "generativelanguage.googleapis.com" in captured_calls[-1]["url"]
 
 
@@ -1487,7 +1501,9 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
     missing_repo_task = missing_repo_resp.json()["result"]["task"]
     assert missing_repo_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
     missing_repo_data = missing_repo_task["status"]["message"]["parts"][0]["data"]
-    assert [r["id"] for r in missing_repo_data["available_repositories"]] == url_repo_ids
+    assert [
+        r["id"] for r in missing_repo_data["available_repositories"]
+    ] == url_repo_ids
 
     # 1. HTML public URL via A2A submit-circular with repository_ids (returns immediately as ingesting, then activity extracts title + Markdown)
     html_resp = await client.post(
@@ -1550,7 +1566,9 @@ async def test_a2a_and_rest_submit_circular_from_public_url(
         ),
     )
     assert mcp_resp.status_code == 200
-    assert mcp_resp.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert (
+        mcp_resp.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    )
 
     # 2. Bare public PDF URL in A2A plain text (works with active MCP server even without repository_ids or AI gateway)
     monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "")
@@ -1717,7 +1735,10 @@ async def test_a2a_status_structured_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifies status.message carries structured DataPart on internal errors and cancel."""
-    async def _boom(_payload: dict[str, Any], _raw_text: str) -> Any:
+
+    async def _boom(
+        _payload: dict[str, Any], _raw_text: str, **_kwargs: Any
+    ) -> Any:
         raise RuntimeError("unexpected boom")
 
     monkeypatch.setattr("app.a2a.executor._resolve_skill_and_params", _boom)
@@ -1729,7 +1750,9 @@ async def test_a2a_status_structured_data(
     assert err_resp.status_code == 200
     err_status = err_resp.json()["result"]["task"]["status"]
     assert err_status["state"] == "TASK_STATE_FAILED"
-    assert err_status["message"]["parts"][0]["data"]["error"]["code"] == "internal_error"
+    assert (
+        err_status["message"]["parts"][0]["data"]["error"]["code"] == "internal_error"
+    )
 
     class _CaptureQueue(EventQueue):
         def __init__(self) -> None:
@@ -1919,3 +1942,714 @@ async def test_a2a_list_circulars_and_retry_surface_errors_and_live_stage(
     assert retry_data["error_code"] is None
     assert retry_data["error_message"] is None
     assert retry_data["repositories"][0]["error_code"] is None
+
+
+async def test_a2a_postgres_task_store_persistence_and_tenant_isolation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    team_a_headers = {
+        "Authorization": "Bearer mock-token-user_a|org_team_persist_a|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    team_b_headers = {
+        "Authorization": "Bearer mock-token-user_b|org_team_persist_b|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    context_id = f"ctx-{uuid4()}"
+
+    send_resp = await client.post(
+        "/a2a",
+        headers=team_a_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-persist-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"skill": "list-circulars"}}],
+                }
+            },
+        },
+    )
+    assert send_resp.status_code == 200
+    task = send_resp.json()["result"]["task"]
+    task_id = task["id"]
+    assert task["contextId"] == context_id
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+
+    # Verify rows exist in DB tables (Layer A + Layer B)
+    stored_task = (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.id) == task_id)
+        )
+    ).scalar_one_or_none()
+    assert stored_task is not None
+    assert stored_task.owner == "team:org_team_persist_a"
+    assert stored_task.context_id == context_id
+
+    stored_version = (
+        await db_session.execute(
+            select(A2ATaskVersionRecord).where(
+                col(A2ATaskVersionRecord.task_id) == task_id
+            )
+        )
+    ).scalar_one_or_none()
+    assert stored_version is not None
+    assert stored_version.version >= 1
+
+    stored_events = (
+        (
+            await db_session.execute(
+                select(A2ATaskEventRecord).where(
+                    col(A2ATaskEventRecord.task_id) == task_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(stored_events) >= 1
+
+    stored_ctx = (
+        await db_session.execute(
+            select(A2AContext).where(
+                col(A2AContext.team_id) == "org_team_persist_a",
+                col(A2AContext.context_id) == context_id,
+            )
+        )
+    ).scalar_one_or_none()
+    assert stored_ctx is not None
+    assert len(stored_ctx.messages) == 2
+
+    # Simulate process restart / replica switch by clearing in-memory ActiveTasks
+    await fastapi_app.state.a2a_request_handler.aclose()
+    fastapi_app.state.a2a_request_handler._active_task_registry._closed = False
+
+    # Team A can retrieve the persisted task via GetTask and ListTasks
+    get_resp = await client.post(
+        "/a2a",
+        headers=team_a_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-get-1",
+            "method": "GetTask",
+            "params": {"id": task_id},
+        },
+    )
+    assert get_resp.status_code == 200
+    assert get_resp.json()["result"]["id"] == task_id
+
+    list_resp = await client.post(
+        "/a2a",
+        headers=team_a_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-list-1",
+            "method": "ListTasks",
+            "params": {"contextId": context_id},
+        },
+    )
+    assert list_resp.status_code == 200
+    listed_ids = [t["id"] for t in list_resp.json()["result"]["tasks"]]
+    assert listed_ids == [task_id]
+
+    # Team B cannot inspect or list Team A's persisted task
+    cross_get = await client.post(
+        "/a2a",
+        headers=team_b_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-get-b",
+            "method": "GetTask",
+            "params": {"id": task_id},
+        },
+    )
+    assert cross_get.status_code == 200
+    assert "error" in cross_get.json()
+
+    cross_list = await client.post(
+        "/a2a",
+        headers=team_b_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-list-b",
+            "method": "ListTasks",
+            "params": {"contextId": context_id},
+        },
+    )
+    assert cross_list.status_code == 200
+    assert cross_list.json()["result"].get("tasks", []) == []
+
+    # Unauthenticated GetTask is rejected
+    unauth_get = await client.post(
+        "/a2a",
+        headers={"A2A-Version": "1.0"},
+        json={
+            "jsonrpc": "2.0",
+            "id": "req-get-anon",
+            "method": "GetTask",
+            "params": {"id": task_id},
+        },
+    )
+    assert unauth_get.status_code == 200
+    assert "error" in unauth_get.json()
+
+
+async def test_a2a_multiturn_input_required_resume_and_context_memory(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_github: dict[str, AsyncMock],
+    mock_temporal: AsyncMock,
+) -> None:
+    admin_headers = {
+        "Authorization": "Bearer mock-token-mt_admin|org_team_mt|org:admin",
+        "A2A-Version": "1.0",
+    }
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-mt_analyst|org_team_mt|org:analyst",
+        "A2A-Version": "1.0",
+    }
+
+    # Connect GitHub repository for org_team_mt
+    install_url_resp = await client.get(
+        f"{API}/github/install-url", headers=admin_headers
+    )
+    state = parse_qs(urlparse(install_url_resp.json()["install_url"]).query)["state"][0]
+    await client.post(
+        f"{API}/github/installations/callback",
+        headers=admin_headers,
+        json={"github_installation_id": 987654, "state": state},
+    )
+    repos_resp = await client.get(f"{API}/github/repositories", headers=analyst_headers)
+    repo_id = repos_resp.json()[0]["id"]
+
+    context_id = f"ctx-mt-{uuid4()}"
+    source_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0"
+
+    # Turn 1: submit-circular without repository_ids -> INPUT_REQUIRED with pending state saved
+    turn1_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "mt-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [
+                        {
+                            "data": {
+                                "skill": "submit-circular",
+                                "source_url": source_url,
+                                "regulator": "RBI",
+                            }
+                        }
+                    ],
+                }
+            },
+        },
+    )
+    assert turn1_resp.status_code == 200
+    turn1_task = turn1_resp.json()["result"]["task"]
+    assert turn1_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    task_id = turn1_task["id"]
+
+    ctx_after_t1 = (
+        await db_session.execute(
+            select(A2AContext).where(
+                col(A2AContext.team_id) == "org_team_mt",
+                col(A2AContext.context_id) == context_id,
+            )
+        )
+    ).scalar_one()
+    assert ctx_after_t1.pending_skill == "submit-circular"
+    assert ctx_after_t1.pending_params["source_url"] == source_url
+
+    # Turn 2: reply on the same task_id & context_id with ONLY repository_ids (no skill or source_url)
+    turn2_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "mt-2",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "taskId": task_id,
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"repository_ids": [repo_id]}}],
+                }
+            },
+        },
+    )
+    assert turn2_resp.status_code == 200
+    turn2_body = turn2_resp.json()
+    turn2_task = turn2_body["result"]["task"]
+    assert turn2_task["id"] == task_id
+    assert turn2_task["status"]["state"] == "TASK_STATE_COMPLETED"
+    created_circular = _extract_artifact_data(turn2_body)["circular"]
+    circular_id = created_circular["id"]
+    assert created_circular["source_url"] == source_url
+    assert created_circular["regulator"] == "RBI"
+
+    await db_session.refresh(ctx_after_t1)
+    assert ctx_after_t1.pending_skill is None
+    assert str(ctx_after_t1.active_circular_id) == circular_id
+
+    # Turn 3: new task in the same context_id omits circular_id -> auto-resolved from memory
+    turn3_resp = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "mt-3",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"skill": "get-implementation-spec"}}],
+                }
+            },
+        },
+    )
+    assert turn3_resp.status_code == 200
+    turn3_task = turn3_resp.json()["result"]["task"]
+    assert turn3_task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert circular_id in turn3_task["status"]["message"]["parts"][0]["data"]["message"]
+
+
+async def test_a2a_multiturn_nl_router_carries_history_and_active_entities(
+    client: AsyncClient,
+    mock_github: dict[str, AsyncMock],
+    mock_temporal: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin_headers = {
+        "Authorization": "Bearer mock-token-nl_admin|org_team_nl|org:admin",
+        "A2A-Version": "1.0",
+    }
+    analyst_headers = {
+        "Authorization": "Bearer mock-token-nl_analyst|org_team_nl|org:analyst",
+        "A2A-Version": "1.0",
+    }
+
+    install_url_resp = await client.get(
+        f"{API}/github/install-url", headers=admin_headers
+    )
+    state = parse_qs(urlparse(install_url_resp.json()["install_url"]).query)["state"][0]
+    await client.post(
+        f"{API}/github/installations/callback",
+        headers=admin_headers,
+        json={"github_installation_id": 987654, "state": state},
+    )
+    repos_resp = await client.get(f"{API}/github/repositories", headers=analyst_headers)
+    repo_id = repos_resp.json()[0]["id"]
+
+    monkeypatch.setattr(
+        settings, "AI_GATEWAY_URL", "https://integrate.api.nvidia.com/v1"
+    )
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "test-gateway-key")
+    monkeypatch.setattr(settings, "MODEL_EXTRACTION", "nvidia/nemotron-3.5")
+
+    llm_requests: list[dict[str, Any]] = []
+    source_url = "https://rbi.org.in/scripts/NotificationUser.aspx?Id=13782&Mode=0"
+
+    class MultiTurnFakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        async def __aenter__(self) -> "MultiTurnFakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            del args
+
+        async def post(
+            self, url: str, headers: dict[str, str], json: dict[str, Any]
+        ) -> MagicMock:
+            del url, headers
+            llm_requests.append(json)
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            latest_prompt = json["messages"][-1]["content"]
+
+            if "Submit" in latest_prompt:
+                tool_name = "submit_circular"
+                tool_args = {"source_url": source_url}
+            elif "transaction-rules" in latest_prompt:
+                # LLM only extracts repository_ids; router merges source_url from pending_params
+                tool_name = "submit_circular"
+                tool_args = {"repository_ids": [repo_id]}
+            else:
+                # LLM calls get_compliance_report without circular_id; executor resolves active_circular_id
+                tool_name = "get_compliance_report"
+                tool_args = {}
+
+            resp.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": tool_name,
+                                        "arguments": json_dumps(tool_args),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            return resp
+
+    json_dumps = json.dumps
+    monkeypatch.setattr(httpx, "AsyncClient", MultiTurnFakeClient)
+
+    context_id = f"ctx-nl-{uuid4()}"
+
+    # Turn 1: NL submit without repo -> INPUT_REQUIRED
+    nl1 = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "nl-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"text": f"Submit {source_url}"}],
+                }
+            },
+        },
+    )
+    assert nl1.status_code == 200
+    assert (
+        nl1.json()["result"]["task"]["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    )
+
+    # Turn 2: NL reply with only repo name -> router sees history + pending_params & merges source_url
+    nl2 = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "nl-2",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "Use the transaction-rules repository"}],
+                }
+            },
+        },
+    )
+    assert nl2.status_code == 200
+    nl2_body = nl2.json()
+    assert nl2_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    circular_id = _extract_artifact_data(nl2_body)["circular"]["id"]
+
+    # Verify LLM saw prior turn & pending_skill in system prompt on Turn 2
+    t2_messages = llm_requests[1]["messages"]
+    assert "submit-circular" in t2_messages[0]["content"]
+    assert any(
+        m["role"] == "user" and source_url in m["content"] for m in t2_messages[:-1]
+    )
+
+    # Turn 3: NL follow-up referencing "its" without repeating circular_id
+    nl3 = await client.post(
+        "/a2a",
+        headers=analyst_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "nl-3",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": context_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "Now get its compliance report"}],
+                }
+            },
+        },
+    )
+    assert nl3.status_code == 200
+    nl3_body = nl3.json()
+    assert nl3_body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _extract_artifact_data(nl3_body)["report"]["circular_id"] == circular_id
+
+    # Verify Turn 3 LLM system prompt carried active_circular_id + conversation history
+    t3_messages = llm_requests[2]["messages"]
+    assert circular_id in t3_messages[0]["content"]
+    assert len(t3_messages) >= 6
+
+
+async def test_a2a_cleanup_webhook_prunes_stale_contexts_and_tasks(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "CLEANUP_WEBHOOK_SECRET", "")
+    assert (await client.post(f"{API}/webhooks/a2a/cleanup")).status_code == 503
+
+    monkeypatch.setattr(settings, "CLEANUP_WEBHOOK_SECRET", "a2a-cleanup-secret")
+    assert (
+        await client.post(
+            f"{API}/webhooks/a2a/cleanup",
+            headers={"Authorization": "Bearer wrong-secret"},
+        )
+    ).status_code == 400
+
+    team_headers = {
+        "Authorization": "Bearer mock-token-a2a_clean|org_a2a_clean|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    stale_ctx_id = f"stale-ctx-{uuid4()}"
+    fresh_ctx_id = f"fresh-ctx-{uuid4()}"
+
+    for idx, cid in enumerate((stale_ctx_id, fresh_ctx_id), 1):
+        resp = await client.post(
+            "/a2a",
+            headers=team_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": f"clean-{idx}",
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": str(uuid4()),
+                        "contextId": cid,
+                        "role": "ROLE_USER",
+                        "parts": [{"data": {"skill": "list-circulars"}}],
+                    }
+                },
+            },
+        )
+        assert resp.status_code == 200
+
+    # Backdate stale_ctx and its A2ATaskRecord by 35 days
+    stale_cutoff_dt = datetime.now(UTC) - timedelta(days=35)
+    stale_ctx_row = (
+        await db_session.execute(
+            select(A2AContext).where(col(A2AContext.context_id) == stale_ctx_id)
+        )
+    ).scalar_one()
+    stale_ctx_row.updated_at = stale_cutoff_dt
+    db_session.add(stale_ctx_row)
+
+    stale_task_row = (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.context_id) == stale_ctx_id)
+        )
+    ).scalar_one()
+    stale_task_id = stale_task_row.id
+    stale_task_row.last_updated = stale_cutoff_dt.replace(tzinfo=None)
+    db_session.add(stale_task_row)
+    await db_session.commit()
+
+    cleanup_resp = await client.post(
+        f"{API}/webhooks/a2a/cleanup",
+        headers={"Authorization": "Bearer a2a-cleanup-secret"},
+    )
+    assert cleanup_resp.status_code == 200
+    body = cleanup_resp.json()
+    assert body["status"] == "ok"
+    assert body["retention_days"] == settings.A2A_RETENTION_DAYS
+    assert body["deleted_contexts"] == 1
+    assert body["deleted_tasks"] == 1
+    assert body["deleted_task_versions"] == 1
+    assert body["deleted_task_events"] >= 1
+
+    # Stale rows are gone; fresh context & task remain
+    assert (
+        await db_session.execute(
+            select(A2AContext).where(col(A2AContext.context_id) == stale_ctx_id)
+        )
+    ).scalar_one_or_none() is None
+    assert (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.id) == stale_task_id)
+        )
+    ).scalar_one_or_none() is None
+    assert (
+        await db_session.execute(
+            select(A2ATaskVersionRecord).where(
+                col(A2ATaskVersionRecord.task_id) == stale_task_id
+            )
+        )
+    ).scalar_one_or_none() is None
+    assert (
+        await db_session.execute(
+            select(A2ATaskEventRecord).where(
+                col(A2ATaskEventRecord.task_id) == stale_task_id
+            )
+        )
+    ).first() is None
+    assert (
+        await db_session.execute(
+            select(A2AContext).where(col(A2AContext.context_id) == fresh_ctx_id)
+        )
+    ).scalar_one_or_none() is not None
+
+    # Custom ?retention_days=1 query parameter overrides default
+    fresh_ctx_row = (
+        await db_session.execute(
+            select(A2AContext).where(col(A2AContext.context_id) == fresh_ctx_id)
+        )
+    ).scalar_one()
+    fresh_ctx_row.updated_at = datetime.now(UTC) - timedelta(days=2)
+    db_session.add(fresh_ctx_row)
+    await db_session.commit()
+
+    custom_resp = await client.post(
+        f"{API}/webhooks/a2a/cleanup",
+        headers={"Authorization": "Bearer a2a-cleanup-secret"},
+        params={"retention_days": 1},
+    )
+    assert custom_resp.status_code == 200
+    assert custom_resp.json()["retention_days"] == 1
+    assert custom_resp.json()["deleted_contexts"] == 1
+
+
+async def test_a2a_context_list_and_delete_endpoints(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    analyst_a = {
+        "Authorization": "Bearer mock-token-ctx_a|org_ctx_a|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    reviewer_a = {
+        "Authorization": "Bearer mock-token-rev_a|org_ctx_a|org:reviewer",
+        "A2A-Version": "1.0",
+    }
+    analyst_b = {
+        "Authorization": "Bearer mock-token-ctx_b|org_ctx_b|org:analyst",
+        "A2A-Version": "1.0",
+    }
+
+    ctx_a_id = f"ctx-a-{uuid4()}"
+    ctx_b_id = f"ctx-b-{uuid4()}"
+
+    for headers, cid in ((analyst_a, ctx_a_id), (analyst_b, ctx_b_id)):
+        resp = await client.post(
+            "/a2a",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": f"seed-{cid}",
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": str(uuid4()),
+                        "contextId": cid,
+                        "role": "ROLE_USER",
+                        "parts": [{"data": {"skill": "list-circulars"}}],
+                    }
+                },
+            },
+        )
+        assert resp.status_code == 200
+
+    list_a = await client.get(f"{API}/a2a/contexts", headers=analyst_a)
+    assert list_a.status_code == 200
+    assert [c["context_id"] for c in list_a.json()] == [ctx_a_id]
+    assert "id" not in list_a.json()[0]
+    assert "pending_params" not in list_a.json()[0]
+
+    list_b = await client.get(f"{API}/a2a/contexts", headers=analyst_b)
+    assert list_b.status_code == 200
+    assert [c["context_id"] for c in list_b.json()] == [ctx_b_id]
+
+    # Reviewer cannot delete context; cross-tenant delete returns 404
+    assert (
+        await client.delete(f"{API}/a2a/contexts/{ctx_a_id}", headers=reviewer_a)
+    ).status_code == 403
+    assert (
+        await client.delete(f"{API}/a2a/contexts/{ctx_a_id}", headers=analyst_b)
+    ).status_code == 404
+
+    # Analyst A deletes ctx_a_id -> removes both A2AContext and persisted A2ATaskRecord
+    del_resp = await client.delete(f"{API}/a2a/contexts/{ctx_a_id}", headers=analyst_a)
+    assert del_resp.status_code == 200
+    del_data = del_resp.json()
+    assert del_data["status"] == "deleted"
+    assert del_data["deleted_contexts"] == 1
+    assert del_data["deleted_tasks"] == 1
+
+    assert (await client.get(f"{API}/a2a/contexts", headers=analyst_a)).json() == []
+    assert (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.context_id) == ctx_a_id)
+        )
+    ).scalar_one_or_none() is None
+    assert (
+        await client.delete(f"{API}/a2a/contexts/{ctx_a_id}", headers=analyst_a)
+    ).status_code == 404
+
+
+async def test_a2a_clerk_deletion_webhooks_purge_contexts_and_tasks(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = {
+        "Authorization": "Bearer mock-token-del_user|org_del_team|org:analyst",
+        "A2A-Version": "1.0",
+    }
+    ctx_id = f"ctx-del-{uuid4()}"
+    resp = await client.post(
+        "/a2a",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "del-seed-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": str(uuid4()),
+                    "contextId": ctx_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"skill": "list-circulars"}}],
+                }
+            },
+        },
+    )
+    assert resp.status_code == 200
+
+    await auth_service.handle_clerk_webhook(
+        db_session,
+        {"type": "organization.deleted", "data": {"id": "org_del_team"}},
+    )
+    await auth_service.handle_clerk_webhook(
+        db_session,
+        {"type": "user.deleted", "data": {"id": "del_user"}},
+    )
+    await db_session.commit()
+
+    assert (
+        await db_session.execute(
+            select(A2AContext).where(col(A2AContext.context_id) == ctx_id)
+        )
+    ).scalar_one_or_none() is None
+    assert (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.context_id) == ctx_id)
+        )
+    ).scalar_one_or_none() is None

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
@@ -10,7 +10,12 @@ from app.core.security import (
     verify_github_webhook,
 )
 from app.infrastructure.database import get_db_session
-from app.services import auth_service, github_service, storage_service
+from app.services import (
+    a2a_context_service,
+    auth_service,
+    github_service,
+    storage_service,
+)
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
 
@@ -70,12 +75,7 @@ async def github_webhook(
     return {"status": "ok", "event": handled}
 
 
-@router.post("/files/cleanup")
-async def cleanup_stale_files_webhook(
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-    authorization: Annotated[str | None, Header()] = None,
-) -> dict[str, int | str]:
-    """Deletes unconfirmed inactive upload drafts older than the configured TTL (default 1h)."""
+def _require_cleanup_auth(authorization: str | None) -> None:
     try:
         verify_cleanup_webhook(authorization)
     except RuntimeError as exc:
@@ -90,5 +90,27 @@ async def cleanup_stale_files_webhook(
             context={"reason": str(exc)},
         ) from exc
 
+
+@router.post("/files/cleanup")
+async def cleanup_stale_files_webhook(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, int | str]:
+    """Deletes unconfirmed inactive upload drafts older than the configured TTL (default 1h)."""
+    _require_cleanup_auth(authorization)
     summary = await storage_service.cleanup_stale_inactive_files(db)
+    return {"status": "ok", **summary}
+
+
+@router.post("/a2a/cleanup")
+async def cleanup_stale_a2a_webhook(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    authorization: Annotated[str | None, Header()] = None,
+    retention_days: Annotated[int | None, Query(ge=1, le=3650)] = None,
+) -> dict[str, int | str]:
+    """Deletes A2A contexts, tasks, versions, and events older than retention_days."""
+    _require_cleanup_auth(authorization)
+    summary = await a2a_context_service.cleanup_stale_a2a_state(
+        db, retention_days=retention_days
+    )
     return {"status": "ok", **summary}

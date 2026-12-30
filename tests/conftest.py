@@ -1,3 +1,4 @@
+import asyncio
 import os
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
@@ -60,6 +61,7 @@ async def setup_test_db() -> AsyncGenerator[None, None]:
     clear_pricing_catalog()
     async with test_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.drop_all)
+    await test_engine.dispose()
 
 
 @pytest.fixture
@@ -75,8 +77,12 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 @pytest.fixture
 async def client() -> AsyncGenerator[AsyncClient, None]:
+    # StaticPool shares one SQLite connection; serialize concurrent sessions
+    # (e.g. A2A EventConsumer + AgentExecutor) so transactions don't interleave.
+    sqlite_session_lock = asyncio.Lock()
+
     async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        async with test_async_session_factory() as session:
+        async with sqlite_session_lock, test_async_session_factory() as session:
             try:
                 yield session
                 await session.commit()
@@ -92,6 +98,19 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
 
+    a2a_handler = getattr(fastapi_app.state, "a2a_request_handler", None)
+    if a2a_handler is not None:
+        registry = a2a_handler._active_task_registry
+        with registry._lock:
+            tasks = list(registry._active_tasks.values())
+        for task in tasks:
+            try:
+                await asyncio.wait_for(task._request_lock.acquire(), timeout=2.0)
+                task._request_lock.release()
+            except TimeoutError:
+                pass
+        await a2a_handler.aclose()
+        registry._closed = False
     fastapi_app.dependency_overrides.clear()
 
 

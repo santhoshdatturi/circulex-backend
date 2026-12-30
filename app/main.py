@@ -23,7 +23,7 @@ from app.infrastructure.providers.temporal import (
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     settings.validate_production()
     async with async_session_factory() as session:
         await load_pricing_catalog(session)
@@ -32,6 +32,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        a2a_handler = getattr(application.state, "a2a_request_handler", None)
+        if a2a_handler is not None:
+            await a2a_handler.aclose()
         await close_temporal_client()
         await close_s3_client()
         shutdown_telemetry()

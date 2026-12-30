@@ -178,6 +178,7 @@ class Settings(BaseSettings):
     AWS_S3_ENDPOINT_URL: Optional[str] = None
     CLEANUP_WEBHOOK_SECRET: str = ""
     STALE_FILE_MAX_AGE_MINUTES: int = 60
+    A2A_RETENTION_DAYS: int = 30
 
     # MCP Connections
     MCP_ENCRYPTION_KEYS: str = ""
