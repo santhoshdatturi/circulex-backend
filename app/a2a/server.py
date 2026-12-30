@@ -12,7 +12,7 @@ from a2a.types import AgentCard
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from fastapi import FastAPI
 from starlette.routing import Mount
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.a2a.agent_card import (
     A2A_BASE_PATH,
@@ -62,7 +62,7 @@ class DefaultA2AVersionMiddleware:
 
                     body_sent = False
 
-                    async def replay_receive() -> dict[str, object]:
+                    async def replay_receive() -> Message:
                         nonlocal body_sent
                         if not body_sent:
                             body_sent = True
