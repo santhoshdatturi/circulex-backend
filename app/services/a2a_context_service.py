@@ -112,7 +112,8 @@ def _truncate_text(text: str, limit: int = _MAX_MESSAGE_CHARS) -> str:
     return f"{cleaned[: limit - 3]}..."
 
 
-def _as_dict(value: Any) -> dict[str, Any]:
+def as_dict(value: Any) -> dict[str, Any]:
+    """Returns `value` if it is a dict, otherwise an empty dict."""
     return value if isinstance(value, dict) else {}
 
 
@@ -126,9 +127,9 @@ def extract_context_entities(
     p = params or {}
     r = result or {}
 
-    circular_obj = _as_dict(r.get("circular"))
-    report_obj = _as_dict(r.get("report"))
-    usage_obj = _as_dict(r.get("usage"))
+    circular_obj = as_dict(r.get("circular"))
+    report_obj = as_dict(r.get("report"))
+    usage_obj = as_dict(r.get("usage"))
     circulars_list = r.get("circulars")
     single_circular_id = (
         circulars_list[0].get("id")
@@ -155,15 +156,15 @@ def extract_context_entities(
     if file_id is not None:
         entities["file_id"] = file_id
 
-    proposal_obj = _as_dict(r.get("proposal"))
+    proposal_obj = as_dict(r.get("proposal"))
     proposal_candidate = proposal_obj.get("id") or p.get("proposal_id")
     if isinstance(proposal_candidate, str) and proposal_candidate.strip():
         entities["proposal_id"] = proposal_candidate.strip()
 
     if not (skill_id == "manage-mcp-servers" and r.get("deleted_server_id")):
-        mcp_obj = _as_dict(r.get("mcp_server"))
-        nested_result = _as_dict(r.get("result"))
-        nested_server = _as_dict(nested_result.get("server"))
+        mcp_obj = as_dict(r.get("mcp_server"))
+        nested_result = as_dict(r.get("result"))
+        nested_server = as_dict(nested_result.get("server"))
         mcp_server_id = _first_valid_uuid(
             [mcp_obj.get("id"), nested_server.get("id"), p.get("server_id")]
         )
@@ -478,9 +479,8 @@ async def cleanup_stale_a2a_state(
     ).all()
     stale_pairs = [(team_owner_key(row[0]), row[1]) for row in deleted_contexts]
 
-    task_filter = (
-        col(A2ATaskRecord.last_updated).is_not(None)
-        & (col(A2ATaskRecord.last_updated) <= cutoff_naive)
+    task_filter = col(A2ATaskRecord.last_updated).is_not(None) & (
+        col(A2ATaskRecord.last_updated) <= cutoff_naive
     )
     if stale_pairs:
         task_filter = or_(
@@ -491,9 +491,7 @@ async def cleanup_stale_a2a_state(
         )
 
     stale_task_ids = list(
-        (await db.execute(select(A2ATaskRecord.id).where(task_filter)))
-        .scalars()
-        .all()
+        (await db.execute(select(A2ATaskRecord.id).where(task_filter))).scalars().all()
     )
     deleted_tasks, deleted_versions, deleted_events = await _delete_tasks_by_ids(
         db, stale_task_ids

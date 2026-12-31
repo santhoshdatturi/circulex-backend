@@ -43,7 +43,7 @@ from app.services import (
     compliance_report_service,
     mcp_service,
     storage_service,
-    usage_service,
+    usage_reporting_service,
 )
 
 ADMIN_ROLES = (TeamRole.ADMIN,)
@@ -439,7 +439,7 @@ async def handle_circular_usage(
     params: dict[str, Any],
 ) -> tuple[dict[str, Any], str]:
     circular_id = _require_uuid(params, "circular_id")
-    usage = await usage_service.get_circular_usage(
+    usage = await usage_reporting_service.get_circular_usage(
         db,
         circular_id=circular_id,
         team_id=caller.team_id,
@@ -459,7 +459,7 @@ async def handle_team_usage_summary(
     caller: AuthenticatedCaller,
     _params: dict[str, Any],
 ) -> tuple[dict[str, Any], str]:
-    summary = await usage_service.get_team_usage_summary(
+    summary = await usage_reporting_service.get_team_usage_summary(
         db,
         team_id=caller.team_id,
     )

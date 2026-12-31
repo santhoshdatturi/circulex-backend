@@ -1,6 +1,8 @@
 import json
 import logging
+import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -9,7 +11,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
-from app.services.a2a_context_service import ConversationContextSnapshot
+from app.services.a2a_context_service import ConversationContextSnapshot, as_dict
 
 logger = logging.getLogger(__name__)
 
@@ -312,11 +314,26 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 
 @dataclass(frozen=True, slots=True)
+class LlmCallTelemetry:
+    """Token and timing metrics captured from a single A2A routing LLM call."""
+
+    agent_name: str
+    model_id: str
+    provider: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    total_tokens: int | None = None
+    duration_ms: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SkillMatch:
     """Matched Circulex skill and extracted parameters."""
 
     skill_id: str
     params: dict[str, Any] = field(default_factory=dict)
+    telemetry: LlmCallTelemetry | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +342,7 @@ class InputRequired:
 
     message: str
     data: dict[str, Any] = field(default_factory=dict)
+    telemetry: LlmCallTelemetry | None = None
 
 
 type SkillRouteResult = SkillMatch | InputRequired
@@ -370,23 +388,122 @@ def _parse_arguments(raw_args: Any) -> dict[str, Any]:
     return {}
 
 
+def _coerce_non_neg_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(0, int(value))
+    return None
+
+
+def _build_llm_telemetry(
+    *,
+    model_id: str,
+    provider: str | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cached_input_tokens: int | None,
+    total_tokens: int | None,
+    duration_ms: int,
+) -> LlmCallTelemetry:
+    resolved_total = (
+        input_tokens + output_tokens
+        if total_tokens is None
+        and input_tokens is not None
+        and output_tokens is not None
+        else total_tokens
+    )
+    return LlmCallTelemetry(
+        agent_name="A2A",
+        model_id=model_id,
+        provider=provider,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached_input_tokens,
+        total_tokens=resolved_total,
+        duration_ms=duration_ms,
+    )
+
+
+def _extract_openai_telemetry(
+    raw: dict[str, Any], *, model_id: str, duration_ms: int
+) -> LlmCallTelemetry:
+    resolved_model = str(raw.get("model") or "").strip() or model_id
+    usage = as_dict(raw.get("usage"))
+    in_tok = _coerce_non_neg_int(
+        usage.get("prompt_tokens")
+        if "prompt_tokens" in usage
+        else usage.get("input_tokens")
+    )
+    out_tok = _coerce_non_neg_int(
+        usage.get("completion_tokens")
+        if "completion_tokens" in usage
+        else usage.get("output_tokens")
+    )
+    prompt_details = as_dict(usage.get("prompt_tokens_details"))
+    cached_tok = _coerce_non_neg_int(
+        prompt_details.get("cached_tokens")
+        if "cached_tokens" in prompt_details
+        else usage.get("cached_input_tokens")
+    )
+    return _build_llm_telemetry(
+        model_id=resolved_model,
+        provider=None,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_input_tokens=cached_tok,
+        total_tokens=_coerce_non_neg_int(usage.get("total_tokens")),
+        duration_ms=duration_ms,
+    )
+
+
+def _extract_gemini_telemetry(
+    raw: dict[str, Any], *, model_id: str, duration_ms: int
+) -> LlmCallTelemetry:
+    resolved_model = str(raw.get("modelVersion") or "").strip() or model_id
+    usage = as_dict(raw.get("usageMetadata"))
+    in_tok = _coerce_non_neg_int(usage.get("promptTokenCount"))
+    cand_tok = _coerce_non_neg_int(usage.get("candidatesTokenCount"))
+    thoughts_tok = _coerce_non_neg_int(usage.get("thoughtsTokenCount"))
+    out_tok = (
+        (cand_tok or 0) + (thoughts_tok or 0)
+        if cand_tok is not None or thoughts_tok is not None
+        else None
+    )
+    return _build_llm_telemetry(
+        model_id=resolved_model,
+        provider="google",
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_input_tokens=_coerce_non_neg_int(usage.get("cachedContentTokenCount")),
+        total_tokens=_coerce_non_neg_int(usage.get("totalTokenCount")),
+        duration_ms=duration_ms,
+    )
+
+
 async def _post_gateway_json(
     endpoint: str,
     *,
     headers: dict[str, str],
     payload: dict[str, Any],
     result_key: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    started_at = time.perf_counter()
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(endpoint, headers=headers, json=payload)
+    duration_ms = max(0, round((time.perf_counter() - started_at) * 1000))
     response.raise_for_status()
-    items = response.json().get(result_key) or []
+    raw_body = response.json()
+    raw_dict = raw_body if isinstance(raw_body, dict) else {}
+    items = raw_dict.get(result_key) or []
     if not items:
         raise DependencyUnavailable(
             "AI routing gateway returned an empty response.",
             code=ErrorCode.EXTERNAL_SERVICE_FAILED,
         )
-    return items
+    return items, raw_dict, duration_ms
 
 
 def _build_system_prompt(context: ConversationContextSnapshot | None) -> str:
@@ -457,7 +574,7 @@ async def _call_openai_gateway(
         *_history_messages(context, gemini=False),
         {"role": "user", "content": user_text},
     ]
-    choices = await _post_gateway_json(
+    choices, raw_body, duration_ms = await _post_gateway_json(
         f"{gateway_url}/chat/completions",
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -472,6 +589,9 @@ async def _call_openai_gateway(
         },
         result_key="choices",
     )
+    telemetry = _extract_openai_telemetry(
+        raw_body, model_id=model_id, duration_ms=duration_ms
+    )
     message = choices[0].get("message") or {}
     tool_calls = message.get("tool_calls") or []
     if tool_calls:
@@ -481,10 +601,11 @@ async def _call_openai_gateway(
             return SkillMatch(
                 skill_id=normalize_skill_id(name),
                 params=_parse_arguments(fn.get("arguments")),
+                telemetry=telemetry,
             )
 
     content = str(message.get("content") or "").strip()
-    return InputRequired(message=content or _CLARIFY_FALLBACK)
+    return InputRequired(message=content or _CLARIFY_FALLBACK, telemetry=telemetry)
 
 
 async def _call_gemini_gateway(
@@ -502,7 +623,7 @@ async def _call_gemini_gateway(
         *_history_messages(context, gemini=True),
         {"role": "user", "parts": [{"text": user_text}]},
     ]
-    candidates = await _post_gateway_json(
+    candidates, raw_body, duration_ms = await _post_gateway_json(
         f"{base}/models/{model_id}:generateContent",
         headers={
             "x-goog-api-key": api_key,
@@ -516,6 +637,9 @@ async def _call_gemini_gateway(
         },
         result_key="candidates",
     )
+    telemetry = _extract_gemini_telemetry(
+        raw_body, model_id=model_id, duration_ms=duration_ms
+    )
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text_parts: list[str] = []
     for part in parts:
@@ -524,11 +648,15 @@ async def _call_gemini_gateway(
             return SkillMatch(
                 skill_id=normalize_skill_id(str(fn_call["name"])),
                 params=_parse_arguments(fn_call.get("args")),
+                telemetry=telemetry,
             )
         if isinstance(part.get("text"), str) and part["text"].strip():
             text_parts.append(part["text"].strip())
 
-    return InputRequired(message="\n".join(text_parts) or _CLARIFY_FALLBACK)
+    return InputRequired(
+        message="\n".join(text_parts) or _CLARIFY_FALLBACK,
+        telemetry=telemetry,
+    )
 
 
 _BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
@@ -549,6 +677,7 @@ def _merge_pending_params(
         return SkillMatch(
             skill_id=result.skill_id,
             params={**context.pending_params, **result.params},
+            telemetry=result.telemetry,
         )
     return result
 

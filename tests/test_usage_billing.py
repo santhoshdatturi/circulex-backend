@@ -1,9 +1,11 @@
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import update as sa_update
@@ -11,13 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.api.rest import webhooks as webhooks_router
+from app.core.config import settings
 from app.core.security import create_sandbox_jwt
 from app.infrastructure.providers import ec2 as ec2_provider
 from app.infrastructure.providers import temporal as temporal_provider
+from app.models.a2a import A2ATaskRecord
 from app.models.circular import RegulatoryCircular
 from app.models.sandbox import SandboxInstance
 from app.models.team import Team
-from app.models.usage import AiUsageEvent, SandboxComputeInterval
+from app.models.usage import A2AUsageEvent, AiUsageEvent, SandboxComputeInterval
 from app.workflows import activities as wf_activities
 from app.workflows.contracts import ProvisionSandboxInput, UpdateCircularStatusInput
 from tests import conftest as test_conftest
@@ -249,6 +253,18 @@ async def test_ec2_compute_intervals_ebs_and_ai_usage_lifecycle(
     assert "sandboxes" not in usage["ec2"]
     assert "by_stage" not in usage["ai"]
     assert "by_model" not in usage["ai"]
+    assert len(usage["agents"]) == 2
+    agents_by_stage = {agent["stage"]: agent for agent in usage["agents"]}
+    assert agents_by_stage["interpreter"]["calls"] == 1
+    assert agents_by_stage["interpreter"]["total_tokens"] == 12000
+    assert agents_by_stage["interpreter"]["models_used"] == ["gpt-4.1-mini"]
+    assert Decimal(agents_by_stage["interpreter"]["estimated_cost_usd"]) > Decimal(0)
+    assert agents_by_stage["coding_goose"]["calls"] == 1
+    assert agents_by_stage["coding_goose"]["total_tokens"] == 60000
+    assert agents_by_stage["coding_goose"]["models_used"] == [
+        "anthropic/claude-sonnet-4"
+    ]
+    assert Decimal(agents_by_stage["coding_goose"]["estimated_cost_usd"]) > Decimal(0)
     assert Decimal(usage["ec2"]["compute_cost_usd"]) > Decimal(0)
     assert Decimal(usage["ec2"]["ebs_cost_usd"]) > Decimal(0)
     assert usage["ai"]["total_calls"] == 2
@@ -562,3 +578,144 @@ async def test_failed_provisioned_sandbox_not_settled_before_termination_and_sto
     assert settle_post.status_code == 200
     assert settle_post.json()["settled_sandboxes"] == 1
     assert Decimal(settle_post.json()["remaining_outstanding_cost_usd"]) == Decimal(0)
+
+
+async def test_a2a_usage_events_added_to_team_summary_and_settled(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "AI_GATEWAY_URL", "https://api.openai.com/v1")
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "sk-test")
+    monkeypatch.setattr(settings, "MODEL_EXTRACTION", "gpt-4o-mini")
+
+    class FakeA2AGatewayClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeA2AGatewayClient":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            pass
+
+        async def post(self, _url: str, **_kwargs: Any) -> MagicMock:
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "list_circulars",
+                                        "arguments": "{}",
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 2000,
+                    "completion_tokens": 500,
+                    "total_tokens": 2500,
+                },
+            }
+            return resp
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeA2AGatewayClient)
+
+    admin_headers = {
+        "Authorization": "Bearer mock-token-u_a2a_bill|team_a2a_bill|org:admin",
+        "A2A-Version": "1.0",
+    }
+    a2a_resp = await client.post(
+        "/a2a",
+        headers=admin_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": "a2a-bill-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "msg-a2a-bill-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "List our circulars"}],
+                }
+            },
+        },
+    )
+    assert a2a_resp.status_code == 200
+    task = a2a_resp.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert task["metadata"]["telemetry"]["total_tokens"] == 2500
+    expected_cost = Decimal(str(task["metadata"]["telemetry"]["estimated_cost_usd"]))
+    assert expected_cost > Decimal(0)
+
+    # Task DB row does NOT persist telemetry, while a2a_usage_events DOES persist billing
+    task_row = (
+        await db_session.execute(
+            select(A2ATaskRecord).where(col(A2ATaskRecord.id) == task["id"])
+        )
+    ).scalar_one()
+    assert task_row.task_metadata is None or "telemetry" not in task_row.task_metadata
+
+    a2a_event = (
+        await db_session.execute(
+            select(A2AUsageEvent).where(col(A2AUsageEvent.team_id) == "team_a2a_bill")
+        )
+    ).scalar_one()
+    assert a2a_event.user_id == "u_a2a_bill"
+    assert a2a_event.task_id == task["id"]
+    assert a2a_event.model_id == "gpt-4o-mini"
+    assert a2a_event.total_tokens == 2500
+    assert a2a_event.estimated_cost_usd == expected_cost
+
+    # Team usage summary aggregates A2A usage alongside circular usage
+    summary_resp = await client.get("/v1/usage/summary", headers=admin_headers)
+    assert summary_resp.status_code == 200
+    summary = summary_resp.json()
+    assert Decimal(summary["a2a_ai_cost_usd"]) == expected_cost
+    assert summary["a2a_tokens"] == 2500
+    assert Decimal(summary["ai_cost_usd"]) == expected_cost
+    assert summary["total_tokens"] == 2500
+    assert Decimal(summary["total_cost_usd"]) == expected_cost
+    assert Decimal(summary["outstanding_cost_usd"]) == expected_cost
+    assert summary["has_outstanding_bills"] is True
+
+    # Team deletion must be blocked while A2A usage is unsettled
+    monkeypatch.setattr(
+        webhooks_router,
+        "verify_clerk_webhook",
+        lambda body, _headers: json.loads(body),
+    )
+    blocked_del = await client.post(
+        "/v1/webhooks/clerk",
+        json={"type": "organization.deleted", "data": {"id": "team_a2a_bill"}},
+    )
+    assert blocked_del.status_code == 409
+    assert blocked_del.json()["error"]["code"] == "outstanding_bills_exist"
+
+    # Admin settles team bills -> settles A2AUsageEvent
+    settle_resp = await client.post("/v1/usage/settle", headers=admin_headers)
+    assert settle_resp.status_code == 200
+    settle_body = settle_resp.json()
+    assert settle_body["settled_ai_events"] == 1
+    assert settle_body["settled_a2a_events"] == 1
+    assert Decimal(settle_body["settled_amount_usd"]) == expected_cost
+    assert Decimal(settle_body["remaining_outstanding_cost_usd"]) == Decimal(0)
+
+    # Now organization.deleted succeeds and cleans up a2a_usage_events
+    allowed_del = await client.post(
+        "/v1/webhooks/clerk",
+        json={"type": "organization.deleted", "data": {"id": "team_a2a_bill"}},
+    )
+    assert allowed_del.status_code == 200
+    assert (
+        await db_session.execute(
+            select(A2AUsageEvent).where(col(A2AUsageEvent.team_id) == "team_a2a_bill")
+        )
+    ).scalars().all() == []

@@ -41,7 +41,7 @@ from app.services import (
     sandbox_service,
     storage_service,
     url_ingestion_service,
-    usage_service,
+    usage_ingestion_service,
 )
 from app.workflows.contracts import UrlIngestionWorkflowInput
 
@@ -147,18 +147,16 @@ async def get_circular_read(
     """Loads a team-scoped circular and enriches it with live stage and artifact readiness."""
     circular = await get_circular(db, circular_id=circular_id, team_id=team_id)
     result = CircularRead.model_validate(circular)
-    report_available, implementation_spec_available = (
-        await compliance_report_service.get_artifact_availability(
-            team_id=team_id,
-            circular_id=circular.id,
-        )
+    (
+        report_available,
+        implementation_spec_available,
+    ) = await compliance_report_service.get_artifact_availability(
+        team_id=team_id,
+        circular_id=circular.id,
     )
     result.report_available = report_available
     result.implementation_spec_available = implementation_spec_available
-    if (
-        circular.temporal_workflow_id
-        and circular.status in _ACTIVE_CIRCULAR_STATUSES
-    ):
+    if circular.temporal_workflow_id and circular.status in _ACTIVE_CIRCULAR_STATUSES:
         stage, detail = await temporal_provider.describe_circular_live_stage(
             circular.temporal_workflow_id
         )
@@ -495,7 +493,7 @@ async def delete_circular(
                     code=ErrorCode.WORKFLOW_UNAVAILABLE,
                 ) from exc
 
-    await usage_service.detach_circular_billing_records(
+    await usage_ingestion_service.detach_circular_billing_records(
         db,
         circular_id=circular_id,
         team_id=team_id,

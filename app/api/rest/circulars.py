@@ -29,7 +29,7 @@ from app.models.usage import CircularUsageResponse
 from app.services import (
     circular_service,
     compliance_report_service,
-    usage_service,
+    usage_reporting_service,
 )
 
 router = APIRouter(
@@ -138,7 +138,7 @@ async def get_circular_usage(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> CircularUsageResponse:
     """Returns EC2 (compute + EBS) and AI usage billing breakdown for a circular."""
-    return await usage_service.get_circular_usage(
+    return await usage_reporting_service.get_circular_usage(
         db,
         circular_id=circular_id,
         team_id=team_id,

@@ -11,7 +11,7 @@ from app.models.sandbox import (
     SandboxMcpServersResponse,
 )
 from app.models.usage import SandboxUsageIngestRequest, SandboxUsageIngestResponse
-from app.services import sandbox_service, usage_service
+from app.services import sandbox_service, usage_ingestion_service
 
 router = APIRouter(
     prefix="/internal/sandboxes",
@@ -71,7 +71,7 @@ async def ingest_sandbox_ai_usage(
         circular_id=circular_id,
         team_id=team_id,
     )
-    recorded, duplicates = await usage_service.ingest_ai_usage_events(
+    recorded, duplicates = await usage_ingestion_service.ingest_ai_usage_events(
         db,
         circular_id=circular_id,
         team_id=team_id,

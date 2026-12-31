@@ -19,7 +19,11 @@ from app.models.file import StoredFile
 from app.models.github import GitHubInstallation
 from app.models.team import Team
 from app.models.user import User
-from app.services import a2a_context_service, usage_service
+from app.services import (
+    a2a_context_service,
+    usage_ingestion_service,
+    usage_reporting_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +233,7 @@ async def delete_team_from_webhook(db: AsyncSession, team_id: str) -> None:
     if team is None:
         return
 
-    if await usage_service.has_outstanding_bills(db, team_id=team_id):
+    if await usage_reporting_service.has_outstanding_bills(db, team_id=team_id):
         raise ConflictError(
             "Cannot delete team while outstanding usage bills exist.",
             code=ErrorCode.OUTSTANDING_BILLS_EXIST,
@@ -276,7 +280,7 @@ async def delete_team_from_webhook(db: AsyncSession, team_id: str) -> None:
             )
 
     # Delete child billing, A2A, & circular records before StoredFile/Team to satisfy strict FKs
-    await usage_service.delete_team_billing_records(db, team_id=team_id)
+    await usage_ingestion_service.delete_team_billing_records(db, team_id=team_id)
     await a2a_context_service.delete_team_a2a_state(db, team_id=team_id)
     await db.execute(
         sa_delete(CircularRepository).where(col(CircularRepository.team_id) == team_id)

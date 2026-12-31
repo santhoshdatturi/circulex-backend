@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from typing import Any, override
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.a2a.router import (
     InputRequired,
+    LlmCallTelemetry,
     SkillMatch,
     SkillRouteResult,
     normalize_skill_id,
@@ -35,8 +37,9 @@ from app.core.errors import (
     AuthenticationRequired,
     ValidationFailed,
 )
+from app.core.pricing import compute_ai_event_cost, ensure_pricing_fresh
 from app.infrastructure.database import open_app_db_session
-from app.services import a2a_context_service
+from app.services import a2a_context_service, usage_ingestion_service
 from app.services.a2a_context_service import (
     ConversationContextSnapshot,
     apply_context_defaults,
@@ -92,11 +95,14 @@ async def _resolve_skill_and_params(
     """
     explicit_skill = payload.get("skill")
     clean_payload = {k: v for k, v in payload.items() if k != "skill"}
+    llm_telemetry: LlmCallTelemetry | None = None
 
     if isinstance(explicit_skill, str) and explicit_skill.strip():
         skill_id = normalize_skill_id(explicit_skill)
         params = clean_payload
-    elif context is not None and context.pending_skill and clean_payload and not raw_text:
+    elif (
+        context is not None and context.pending_skill and clean_payload and not raw_text
+    ):
         skill_id = normalize_skill_id(context.pending_skill)
         params = {**context.pending_params, **clean_payload}
     else:
@@ -108,10 +114,12 @@ async def _resolve_skill_and_params(
             return route_result
         skill_id = route_result.skill_id
         params = {**route_result.params, **clean_payload}
+        llm_telemetry = route_result.telemetry
 
     return SkillMatch(
         skill_id=skill_id,
         params=apply_context_defaults(skill_id, params, context),
+        telemetry=llm_telemetry,
     )
 
 
@@ -128,19 +136,84 @@ def _extract_authorization_header(context: RequestContext) -> str | None:
     return None
 
 
-async def _send_input_required(updater: TaskUpdater, prompt: InputRequired) -> None:
-    await updater.requires_input(
-        updater.new_agent_message(
-            [
-                _struct_part(
-                    {
-                        "status": "input_required",
-                        "message": prompt.message,
-                        **prompt.data,
-                    }
-                )
-            ]
+def _build_telemetry_metadata(
+    *,
+    started_at: float,
+    llm_telemetry: LlmCallTelemetry | None = None,
+    estimated_cost_usd: float | None = None,
+) -> dict[str, Any]:
+    """Build A2A `metadata.telemetry` payload for the current request only."""
+    duration_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+    telemetry: dict[str, Any] = {"duration_ms": duration_ms}
+
+    if llm_telemetry is not None:
+        shared_metrics = {
+            key: value
+            for key, value in (
+                ("input_tokens", llm_telemetry.input_tokens),
+                ("output_tokens", llm_telemetry.output_tokens),
+                ("total_tokens", llm_telemetry.total_tokens),
+                ("estimated_cost_usd", estimated_cost_usd),
+            )
+            if value is not None
+        }
+        agent_entry: dict[str, Any] = {
+            "name": llm_telemetry.agent_name,
+            "llm_calls": 1,
+            "models_used": [llm_telemetry.model_id],
+            **shared_metrics,
+        }
+        if llm_telemetry.duration_ms is not None:
+            agent_entry["duration_ms"] = llm_telemetry.duration_ms
+
+        telemetry.update(
+            {
+                "llm_calls": 1,
+                "agents_invoked": 1,
+                "models_used": [llm_telemetry.model_id],
+                **shared_metrics,
+                "agents": [agent_entry],
+            }
         )
+
+    return {"telemetry": telemetry}
+
+
+async def _emit_status(
+    updater: TaskUpdater,
+    state: TaskState,
+    payload: dict[str, Any],
+    *,
+    started_at: float,
+    llm_telemetry: LlmCallTelemetry | None,
+    estimated_cost_usd: float | None,
+) -> None:
+    await updater.update_status(
+        state,
+        updater.new_agent_message([_struct_part(payload)]),
+        metadata=_build_telemetry_metadata(
+            started_at=started_at,
+            llm_telemetry=llm_telemetry,
+            estimated_cost_usd=estimated_cost_usd,
+        ),
+    )
+
+
+async def _send_input_required(
+    updater: TaskUpdater,
+    prompt: InputRequired,
+    *,
+    started_at: float,
+    llm_telemetry: LlmCallTelemetry | None,
+    estimated_cost_usd: float | None,
+) -> None:
+    await _emit_status(
+        updater,
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+        {"status": "input_required", "message": prompt.message, **prompt.data},
+        started_at=started_at,
+        llm_telemetry=llm_telemetry,
+        estimated_cost_usd=estimated_cost_usd,
     )
 
 
@@ -213,12 +286,59 @@ class CirculexAgentExecutor(AgentExecutor):
         async with open_app_db_session(self._app) as session:
             await a2a_context_service.record_turn(session, **kwargs)
 
+    async def _record_and_price_a2a_usage(
+        self,
+        *,
+        caller: AuthenticatedCaller | None,
+        task_id: str,
+        llm_telemetry: LlmCallTelemetry | None,
+    ) -> float | None:
+        if llm_telemetry is None or (
+            llm_telemetry.input_tokens is None and llm_telemetry.output_tokens is None
+        ):
+            return None
+
+        if caller is not None:
+            async with open_app_db_session(self._app) as db:
+                event = await usage_ingestion_service.record_a2a_usage_event(
+                    db,
+                    team_id=caller.team_id,
+                    user_id=caller.user_id,
+                    task_id=task_id,
+                    model_id=llm_telemetry.model_id,
+                    provider=llm_telemetry.provider,
+                    input_tokens=llm_telemetry.input_tokens or 0,
+                    output_tokens=llm_telemetry.output_tokens or 0,
+                    cached_input_tokens=llm_telemetry.cached_input_tokens or 0,
+                    total_tokens=llm_telemetry.total_tokens,
+                )
+            return float(event.estimated_cost_usd)
+
+        async with open_app_db_session(self._app) as db:
+            await ensure_pricing_fresh(db)
+        try:
+            _, _, _, _, cost = compute_ai_event_cost(
+                model_id=llm_telemetry.model_id,
+                input_tokens=llm_telemetry.input_tokens or 0,
+                output_tokens=llm_telemetry.output_tokens or 0,
+                cached_input_tokens=llm_telemetry.cached_input_tokens or 0,
+                provider=llm_telemetry.provider,
+            )
+            return float(cost)
+        except LookupError:
+            logger.warning(
+                "No AI pricing rate found for unauthenticated A2A model_id=%s",
+                llm_telemetry.model_id,
+            )
+            return None
+
     @override
     async def execute(
         self,
         context: RequestContext,
         event_queue: EventQueue,
     ) -> None:
+        started_at = time.perf_counter()
         task_id = context.task_id or ""
         context_id = context.context_id or ""
         if context.current_task is None:
@@ -242,6 +362,8 @@ class CirculexAgentExecutor(AgentExecutor):
         skill_id = "unknown"
         result: dict[str, Any] = {}
         summary = ""
+        llm_telemetry: LlmCallTelemetry | None = None
+        estimated_cost_usd: float | None = None
 
         try:
             caller, auth_error = await self._resolve_caller(context)
@@ -256,6 +378,12 @@ class CirculexAgentExecutor(AgentExecutor):
             route = await _resolve_skill_and_params(
                 payload, raw_text, context=ctx_snapshot
             )
+            llm_telemetry = route.telemetry
+            estimated_cost_usd = await self._record_and_price_a2a_usage(
+                caller=caller,
+                task_id=task_id,
+                llm_telemetry=llm_telemetry,
+            )
             if isinstance(route, InputRequired):
                 await self._record_turn(
                     caller=caller,
@@ -263,7 +391,13 @@ class CirculexAgentExecutor(AgentExecutor):
                     user_text=raw_text,
                     assistant_text=route.message,
                 )
-                await _send_input_required(updater, route)
+                await _send_input_required(
+                    updater,
+                    route,
+                    started_at=started_at,
+                    llm_telemetry=llm_telemetry,
+                    estimated_cost_usd=estimated_cost_usd,
+                )
                 return
 
             skill_id = route.skill_id
@@ -320,44 +454,62 @@ class CirculexAgentExecutor(AgentExecutor):
                             clear_pending=True,
                         )
                 if pending_outcome is not None:
-                    await _send_input_required(updater, pending_outcome)
+                    await _send_input_required(
+                        updater,
+                        pending_outcome,
+                        started_at=started_at,
+                        llm_telemetry=llm_telemetry,
+                        estimated_cost_usd=estimated_cost_usd,
+                    )
                     return
         except AuthenticationError as exc:
-            auth_payload = {
-                "error": {
-                    "code": str(exc.code),
-                    "message": (
-                        f"{exc.safe_message} Provide a Circulex Agent Bearer token "
-                        "in the 'Authorization: Bearer <token>' header."
-                    ),
+            await _emit_status(
+                updater,
+                TaskState.TASK_STATE_AUTH_REQUIRED,
+                {
+                    "error": {
+                        "code": str(exc.code),
+                        "message": (
+                            f"{exc.safe_message} Provide a Circulex Agent Bearer token "
+                            "in the 'Authorization: Bearer <token>' header."
+                        ),
+                    },
+                    "auth_scheme": "bearer",
                 },
-                "auth_scheme": "bearer",
-            }
-            await updater.requires_auth(
-                updater.new_agent_message([_struct_part(auth_payload)])
+                started_at=started_at,
+                llm_telemetry=llm_telemetry,
+                estimated_cost_usd=estimated_cost_usd,
             )
             return
         except AppError as exc:
-            error_payload = {
-                "error": {
-                    "code": str(exc.code),
-                    "message": exc.safe_message,
-                }
-            }
-            await updater.failed(
-                updater.new_agent_message([_struct_part(error_payload)])
+            await _emit_status(
+                updater,
+                TaskState.TASK_STATE_FAILED,
+                {
+                    "error": {
+                        "code": str(exc.code),
+                        "message": exc.safe_message,
+                    }
+                },
+                started_at=started_at,
+                llm_telemetry=llm_telemetry,
+                estimated_cost_usd=estimated_cost_usd,
             )
             return
         except Exception:
             logger.exception("Unhandled error in Circulex A2A skill '%s'", skill_id)
-            error_payload = {
-                "error": {
-                    "code": "internal_error",
-                    "message": "Internal error while executing Circulex A2A skill.",
-                }
-            }
-            await updater.failed(
-                updater.new_agent_message([_struct_part(error_payload)])
+            await _emit_status(
+                updater,
+                TaskState.TASK_STATE_FAILED,
+                {
+                    "error": {
+                        "code": "internal_error",
+                        "message": "Internal error while executing Circulex A2A skill.",
+                    }
+                },
+                started_at=started_at,
+                llm_telemetry=llm_telemetry,
+                estimated_cost_usd=estimated_cost_usd,
             )
             return
 
@@ -365,8 +517,13 @@ class CirculexAgentExecutor(AgentExecutor):
             [_struct_part(result), Part(text=summary)],
             name=f"{skill_id}-result",
         )
-        await updater.complete(
-            updater.new_agent_message([_struct_part({**result, "message": summary})])
+        await _emit_status(
+            updater,
+            TaskState.TASK_STATE_COMPLETED,
+            {**result, "message": summary},
+            started_at=started_at,
+            llm_telemetry=llm_telemetry,
+            estimated_cost_usd=estimated_cost_usd,
         )
 
     @override

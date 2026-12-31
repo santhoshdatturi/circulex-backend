@@ -1736,9 +1736,7 @@ async def test_a2a_status_structured_data(
 ) -> None:
     """Verifies status.message carries structured DataPart on internal errors and cancel."""
 
-    async def _boom(
-        _payload: dict[str, Any], _raw_text: str, **_kwargs: Any
-    ) -> Any:
+    async def _boom(_payload: dict[str, Any], _raw_text: str, **_kwargs: Any) -> Any:
         raise RuntimeError("unexpected boom")
 
     monkeypatch.setattr("app.a2a.executor._resolve_skill_and_params", _boom)

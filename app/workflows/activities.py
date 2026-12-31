@@ -28,7 +28,7 @@ from app.services import (
     sandbox_service,
     storage_service,
     url_ingestion_service,
-    usage_service,
+    usage_ingestion_service,
 )
 from app.workflows.contracts import (
     ProvisionSandboxInput,
@@ -168,7 +168,7 @@ async def wait_for_ec2_running(instance_id: str, circular_id: str) -> str:
         sandbox.updated_at = now
         session.add(sandbox)
         await session.flush()
-        await usage_service.open_compute_interval(
+        await usage_ingestion_service.open_compute_interval(
             session, sandbox=sandbox, started_at=now
         )
 
@@ -195,7 +195,7 @@ async def stop_sandbox_ec2(instance_id: str, circular_id: str) -> None:
             sandbox.status = SandboxStatus.STOPPED
         sandbox.updated_at = now
         session.add(sandbox)
-        await usage_service.close_open_compute_intervals(
+        await usage_ingestion_service.close_open_compute_intervals(
             session, sandbox=sandbox, ended_at=now
         )
 
@@ -222,7 +222,7 @@ async def start_sandbox_ec2(instance_id: str, circular_id: str) -> None:
         sandbox.updated_at = now
         session.add(sandbox)
         await session.flush()
-        await usage_service.open_compute_interval(
+        await usage_ingestion_service.open_compute_interval(
             session, sandbox=sandbox, started_at=now
         )
 
@@ -252,10 +252,10 @@ async def terminate_sandbox_ec2(instance_id: str, circular_id: str) -> None:
         session: AsyncSession, sandbox: SandboxInstance, now: datetime
     ) -> None:
         sandbox.status = SandboxStatus.TERMINATED
-        await usage_service.close_open_compute_intervals(
+        await usage_ingestion_service.close_open_compute_intervals(
             session, sandbox=sandbox, ended_at=now
         )
-        await usage_service.finalize_sandbox_ebs_cost(
+        await usage_ingestion_service.finalize_sandbox_ebs_cost(
             session, sandbox=sandbox, terminated_at=now
         )
 
@@ -440,7 +440,7 @@ async def update_circular_status(payload: UpdateCircularStatusInput) -> None:
                 sandbox.updated_at = now
                 if payload.status == CircularStatus.FAILED.value:
                     sandbox.status = SandboxStatus.FAILED
-                    await usage_service.close_open_compute_intervals(
+                    await usage_ingestion_service.close_open_compute_intervals(
                         session, sandbox=sandbox, ended_at=now
                     )
                 session.add(sandbox)

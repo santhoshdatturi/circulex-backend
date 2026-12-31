@@ -1,9 +1,12 @@
 from types import TracebackType
-from typing import Any, cast
+from typing import Any, TypeVar, cast, override
 
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
+from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
+from a2a.server.events import Event
+from a2a.types import Task, TaskStatusUpdateEvent
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +16,47 @@ from app.models.a2a import (
     A2ATaskRecord,
     A2ATaskVersionRecord,
 )
+
+_MsgT = TypeVar("_MsgT", bound=Task | TaskStatusUpdateEvent)
+
+
+def _strip_telemetry_from_message(msg: _MsgT) -> _MsgT:
+    if not msg.HasField("metadata") or "telemetry" not in msg.metadata.fields:
+        return msg
+    cloned = type(msg)()
+    cloned.CopyFrom(msg)
+    del cloned.metadata.fields["telemetry"]
+    if not cloned.metadata.fields:
+        cloned.ClearField("metadata")
+    return cloned
+
+
+class CirculexDatabaseTaskStore(VersionedDatabaseTaskStore):
+    """Persists A2A tasks/events without storing ephemeral per-request `telemetry`."""
+
+    @override
+    async def save(
+        self,
+        task: Task,
+        *,
+        event: Event | None = None,
+        prev: Task | None = None,
+        prev_version: TaskVersion,
+        context: ServerCallContext,
+    ) -> TaskVersion:
+        sanitized_task = _strip_telemetry_from_message(task)
+        sanitized_event = (
+            _strip_telemetry_from_message(event)
+            if isinstance(event, (Task, TaskStatusUpdateEvent))
+            else event
+        )
+        return await super().save(
+            sanitized_task,
+            event=sanitized_event,
+            prev=prev,
+            prev_version=prev_version,
+            context=context,
+        )
 
 
 def resolve_team_owner(context: ServerCallContext) -> str:
@@ -59,13 +103,13 @@ class _AppAwareSessionMaker:
 
 def create_a2a_task_store_and_stream(
     app: FastAPI | None,
-) -> tuple[VersionedDatabaseTaskStore, DatabaseTaskEventStream]:
+) -> tuple[CirculexDatabaseTaskStore, DatabaseTaskEventStream]:
     """
-    Creates a Postgres-backed `VersionedDatabaseTaskStore` and `DatabaseTaskEventStream`
+    Creates a Postgres-backed `CirculexDatabaseTaskStore` and `DatabaseTaskEventStream`
     bound to Circulex's canonical SQLModel task/version/event tables and session provider.
     """
     session_maker = cast(Any, _AppAwareSessionMaker(app))
-    task_store = VersionedDatabaseTaskStore(
+    task_store = CirculexDatabaseTaskStore(
         engine=engine,
         create_table=False,
         owner_resolver=resolve_team_owner,
